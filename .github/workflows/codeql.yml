@@ -1,0 +1,51 @@
+name: codeql
+
+# CodeQL code scanning for the Python sources and the workflow files.
+#
+# CodeQL on a private repository needs GitHub Advanced Security, so the whole job is guarded
+# by the repository visibility. It skips itself until the repository is public.
+# act cannot download the CodeQL bundle or upload SARIF to code scanning, so init and analyze
+# carry `if: ${{ !env.ACT }}`. Under act the job (given a public repository event) only checks
+# out the code and prints a note. The status checks are named `codeql (python)` and `codeql (actions)`.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1" # Mondays 04:17 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  codeql:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, actions]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - if: ${{ !env.ACT }}
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - if: ${{ !env.ACT }}
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:${{ matrix.language }}
+      - if: ${{ env.ACT }}
+        run: echo 'act, CodeQL init and analyze skipped (no CodeQL bundle, no SARIF upload)'

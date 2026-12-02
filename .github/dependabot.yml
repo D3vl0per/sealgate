@@ -1,0 +1,40 @@
+# Dependabot version updates. One grouped pull request per ecosystem for minor and patch
+# updates; major updates come as separate pull requests.
+#
+# uv: the dependencies are declared in packages/*/pyproject.toml and locked in the root
+# uv.lock, so the entry covers the root and every workspace member. Pins in
+# build-constraints.txt are not a uv input and are bumped by hand (see the developer guide).
+version: 2
+updates:
+  - package-ecosystem: uv
+    directories: ["/", "/packages/*"]
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      uv-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "ci(deps)"
+    groups:
+      actions-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      docker-minor-patch:
+        update-types: [minor, patch]

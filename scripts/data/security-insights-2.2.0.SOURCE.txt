@@ -1,0 +1,14 @@
+OpenSSF Security Insights specification, version 2.2.0
+Source:   https://github.com/ossf/security-insights-spec, tag v2.2.0, commit 701ac2a02ef17fc8b316f5df685428773c51372a
+File:     spec/schema.cue, stored here unchanged as security-insights-2.2.0.schema.cue
+License:  Community Specification License 1.0 (https://github.com/CommunitySpecification/1.0)
+
+The official schema is written in CUE and the project publishes no JSON Schema for this
+version. security-insights-2.2.0.schema.json is a hand translation of the CUE file to JSON
+Schema (draft 2020-12) so that scripts/check_security_insights.py can use jsonschema.
+Translation rules:
+  - required fields in CUE (no ?) are listed in "required"
+  - CUE definitions are closed, so each object has additionalProperties false
+  - #URL, #Email, #Date and #SchemaVersion keep their regular expressions
+  - lists written [X, ...] in CUE have minItems 1
+Update by replacing the .cue file from a newer tag, then editing the .json to match.

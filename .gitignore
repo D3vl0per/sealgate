@@ -1,0 +1,14 @@
+.venv/
+dist/
+.ruff_cache/
+.coverage
+htmlcov/
+sbom/
+__pycache__/
+.pytest_cache/
+coverage*.xml
+# Real samples never enter the repository. The README quick start writes into demo/.
+.local-fixtures/
+/demo/
+*.pdf
+!packages/*/tests/fixtures/**/*.pdf

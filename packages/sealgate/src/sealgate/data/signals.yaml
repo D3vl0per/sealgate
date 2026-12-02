@@ -1,0 +1,17 @@
+# Attack-signal policy for the consuming service. Every finding code belongs to one category
+# (see CATEGORY in sealgate/signals.py). Each category, or a single code under "codes", gets
+# a level (critical | warning | none) and a handling recommendation (malware_analysis |
+# human_review | caller_error | none). A code no category knows is "unclassified" (fail
+# closed). Levels never change verdicts: a quarantined document stays quarantined.
+categories:
+  issuer_content: {level: critical, handling: malware_analysis}
+  parser_differential: {level: critical, handling: malware_analysis}
+  signature_absent: {level: critical, handling: human_review}
+  unclassified: {level: critical, handling: malware_analysis}
+  profile_deviation: {level: warning, handling: human_review}
+  transit_tamper: {level: warning, handling: malware_analysis}
+  parser_abuse: {level: warning, handling: malware_analysis}
+  layout_drift: {level: warning, handling: human_review}
+  data_anomaly: {level: warning, handling: human_review}
+  caller_contract: {level: none, handling: caller_error}
+codes: {}

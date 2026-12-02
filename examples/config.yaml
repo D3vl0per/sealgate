@@ -1,0 +1,67 @@
+server:
+  host: 127.0.0.1
+  port: 8080
+  root_path: ""               # when behind a reverse proxy prefix
+  proxy_headers: false
+  forwarded_allow_ips: []
+  # one process per container; scale with replicas (no "workers" key: per-process limits,
+  # metrics and token reload would otherwise diverge)
+tls:
+  enabled: false
+  cert_file: /etc/sealgate/tls/server.crt
+  key_file: /etc/sealgate/tls/server.key
+  key_password_file: null
+  min_version: "1.2"          # "1.2" | "1.3"
+  ciphers: "ECDHE+AESGCM:ECDHE+CHACHA20"   # applies to TLS 1.2; 1.3 suites are OpenSSL defaults
+  client_ca_file: null        # set to require client certificates (mTLS)
+http:
+  max_upload_bytes: 20971520
+  max_template_bytes: 1048576
+  max_samples_per_request: 50
+  request_timeout_s: 60
+  keepalive_timeout_s: 5
+  max_concurrent: 4
+  queue: 32
+  max_header_bytes: 16384
+  allow_inline_rules: false   # POST /v1/verify "rules" part; also needs scope verify:inline-rules
+  cors_origins: []            # empty = no CORS headers
+  hsts: true                  # only sent when tls.enabled
+auth:
+  mode: token                 # token | none (none needs a loopback bind, or tls.enabled with tls.client_ca_file)
+  header: Authorization       # "Authorization" expects "Bearer <token>"; any other name (e.g. X-API-Key) takes the raw token
+  tokens_file: /run/secrets/sealgate_tokens  # one token per line: "<id> <scope,scope> sha256:<hex of token>"
+  reload_interval_s: 10       # tokens_file mtime check; a bad file keeps the previous table
+  # scopes: verify | verify:inline-rules | templates:read | templates:write | templates:approve
+metrics:
+  enabled: false
+  listen: 127.0.0.1:9464      # separate listener, no auth; keep it on an internal interface
+otel:
+  enabled: false              # needs the optional extra: sealgate-server[otel]
+  endpoint: http://localhost:4318
+  protocol: http/protobuf     # http/protobuf | grpc
+  headers_file: null          # "key=value" lines, e.g. vendor API keys
+  service_name: sealgate
+  traces: true
+  metrics: true
+  sample_ratio: 1.0
+  # standard OTEL_* env vars win over these keys
+integrity:
+  enabled: false              # sign responses (docs/api.md, "Response signatures")
+  algorithm: ed25519          # ed25519 | hmac-sha256
+  key_id: sealgate-2026-1
+  key_file: /run/secrets/sealgate_signing_key   # PEM private key (ed25519) or raw secret, >= 32 bytes (hmac)
+  cover: [verify, templates]  # endpoint groups whose responses are signed
+  attest: false               # always add a verdict attestation (docs/api.md, "Attestations"); needs enabled + ed25519
+engine:
+  templates_dir: /var/lib/sealgate/templates
+  profile_key_file: /run/secrets/sealgate_profile_key
+  matchers_file: null
+  signals_file: null
+  sandbox: { timeout_s: 15, mem_bytes: 805306368, cpu_s: 10, network_isolation: auto }
+ui:
+  enabled: true
+  path: /ui
+logging:
+  level: info
+  format: json                # json | text
+  access_log: true            # logs route template, status, token id, duration; never the query string

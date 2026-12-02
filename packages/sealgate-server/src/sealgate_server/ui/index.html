@@ -1,0 +1,170 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: LicenseRef-MPL-2.0-with-Commons-Clause -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>sealgate</title>
+  <link rel="stylesheet" href="app.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <h1>sealgate</h1>
+    <form id="token-form" class="inline" autocomplete="off">
+      <label for="token-input">API token</label>
+      <input id="token-input" type="password" autocomplete="off" spellcheck="false">
+      <button type="submit">Use token</button>
+      <button type="button" id="token-clear">Forget</button>
+    </form>
+    <p id="who" class="muted" role="status"></p>
+  </header>
+  <p id="banner" class="banner" role="alert" hidden></p>
+
+  <nav class="tabs" role="tablist" aria-label="Sections">
+    <button role="tab" id="tab-samples" aria-controls="panel-samples" data-tab="samples">Samples</button>
+    <button role="tab" id="tab-templates" aria-controls="panel-templates" data-tab="templates">Templates</button>
+    <button role="tab" id="tab-test" aria-controls="panel-test" data-tab="test">Test file</button>
+  </nav>
+
+  <main>
+    <section id="panel-samples" role="tabpanel" aria-labelledby="tab-samples" hidden>
+      <h2>Generate a template from samples</h2>
+      <p class="muted" id="smp-limits"></p>
+      <form id="smp-form" class="card">
+        <label for="smp-id">Template id</label>
+        <input id="smp-id" required maxlength="64" spellcheck="false" autocomplete="off">
+        <div id="smp-drop" class="drop" tabindex="0" role="button" aria-label="Choose sample PDF files">
+          Drop sample PDFs here or click to choose
+        </div>
+        <input id="smp-files" type="file" accept=".pdf,application/pdf" multiple hidden>
+        <ul id="smp-chosen" class="list"></ul>
+        <p id="smp-check" class="muted" role="status"></p>
+        <div>
+          <button type="submit" id="smp-generate">Generate</button>
+          <button type="button" id="smp-largest" hidden>Use largest group</button>
+          <button type="button" id="smp-reset">Clear</button>
+        </div>
+      </form>
+      <p id="smp-error" class="banner" role="alert" hidden></p>
+      <div id="smp-result" hidden>
+        <h3>Draft <code id="smp-draft-id"></code></h3>
+        <p class="muted" id="smp-groups"></p>
+        <table id="smp-report">
+          <thead><tr><th>Field</th><th>Coverage</th><th>Suggested matcher</th><th>Required</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <h3>Page sketch</h3>
+        <p class="muted" id="smp-sketch-note"></p>
+        <svg id="smp-sketch" class="sketch" role="img" aria-label="Field rectangles on a page sketch"></svg>
+        <p id="smp-warn" class="banner" hidden></p>
+        <div id="smp-confirm" class="card" hidden>
+          <p id="smp-confirm-text"></p>
+          <div>
+            <button type="button" id="smp-confirm-yes">Replace and learn</button>
+            <button type="button" id="smp-confirm-no">Cancel</button>
+          </div>
+        </div>
+        <p id="smp-skipped" role="status"><strong></strong></p>
+        <div>
+          <button type="button" id="smp-save">Save and learn</button>
+          <span id="smp-status" class="muted" role="status"></span>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-templates" role="tabpanel" aria-labelledby="tab-templates" hidden>
+      <div class="split">
+        <div>
+          <h2>Templates</h2>
+          <button type="button" id="tpl-refresh">Refresh</button>
+          <ul id="tpl-list" class="list"></ul>
+          <p id="tpl-empty" class="muted" hidden>No templates.</p>
+        </div>
+        <div id="tpl-detail" hidden>
+          <h2 id="tpl-title"></h2>
+          <p id="tpl-desc" class="muted"></p>
+          <h3>Fields</h3>
+          <p id="tpl-policy" class="muted"></p>
+          <table id="tpl-fields">
+            <thead><tr><th>Name</th><th>Rect</th><th>Matcher</th><th>Required</th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <h3>Versions</h3>
+          <table id="tpl-versions">
+            <thead><tr><th>Id</th><th>Status</th><th>Approved by</th><th>Approved at</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <form id="approve-form" class="card" hidden>
+            <h4>Approve candidate <code id="approve-cand"></code></h4>
+            <p class="muted">Digest <code id="approve-digest"></code></p>
+            <label for="approve-as">New version id</label>
+            <input id="approve-as" required maxlength="64" spellcheck="false">
+            <label for="approve-by">Approver name</label>
+            <input id="approve-by" required maxlength="128">
+            <div>
+              <button type="submit">Approve</button>
+              <button type="button" id="approve-cancel">Cancel</button>
+            </div>
+          </form>
+          <h3>YAML</h3>
+          <textarea id="tpl-yaml" rows="18" spellcheck="false" aria-label="Template YAML"></textarea>
+          <div>
+            <button type="button" id="tpl-save">Save</button>
+            <span id="tpl-status" class="muted" role="status"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-test" role="tabpanel" aria-labelledby="tab-test" hidden>
+      <h2>Test a file</h2>
+      <form id="tst-form" class="card">
+        <label for="tst-file">PDF file</label>
+        <input id="tst-file" type="file" accept=".pdf,application/pdf">
+        <label for="tst-template">Template</label>
+        <select id="tst-template"><option value="">all templates</option></select>
+        <label for="tst-expected">Expected values (JSON, optional)</label>
+        <textarea id="tst-expected" rows="4" spellcheck="false" placeholder='{"requestId": "r-1", "fields": {"name": "text"}}'></textarea>
+        <div id="tst-rules-box" hidden>
+          <label for="tst-rules">Inline rules (YAML or JSON, optional)</label>
+          <textarea id="tst-rules" rows="6" spellcheck="false"></textarea>
+        </div>
+        <label id="tst-attest-box" hidden><input id="tst-attest" type="checkbox"> Request an attestation</label>
+        <label><input id="tst-inventory" type="checkbox"> Request an inventory</label>
+        <div>
+          <button type="submit" id="tst-run" disabled>Evaluate</button>
+          <span id="tst-status" class="muted" role="status"></span>
+        </div>
+      </form>
+      <p id="tst-error" class="banner" role="alert" hidden></p>
+      <div id="tst-result" hidden>
+        <p>
+          <span id="tst-badge" class="badge" role="status"></span>
+          <span id="tst-rules-src" class="tag" hidden></span>
+        </p>
+        <p id="tst-signed" class="muted" hidden>Response is signed (not verified in browser).</p>
+        <dl id="tst-summary" class="facts"></dl>
+        <h3>Findings</h3>
+        <p id="tst-nofindings" class="muted" hidden>No findings.</p>
+        <table id="tst-findings">
+          <thead><tr><th>Code</th><th>Severity</th><th>Check</th><th>Detail</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <h3>Fields</h3>
+        <p class="muted" id="tst-fields-note"></p>
+        <table id="tst-fields">
+          <thead><tr><th>Field</th><th>Result</th><th>Codes</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <h3>Durations</h3>
+        <svg id="tst-durations" class="bars" role="img" aria-label="Duration per check in milliseconds"></svg>
+        <h3>Verdict JSON <button type="button" id="tst-copy">Copy</button> <span id="tst-copied" class="muted" role="status"></span></h3>
+        <pre id="tst-raw" class="raw"></pre>
+        <details id="tst-attestation" hidden><summary>Attestation</summary><pre class="raw"></pre></details>
+        <details id="tst-inventory-out" hidden><summary>Inventory</summary><pre class="raw"></pre></details>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

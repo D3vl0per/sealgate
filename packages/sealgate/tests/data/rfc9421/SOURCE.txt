@@ -1,0 +1,13 @@
+Source: RFC 9421, "HTTP Message Signatures", https://www.rfc-editor.org/rfc/rfc9421.txt
+Retrieved 2026-12-02. Excerpts copied verbatim (only the 3-space page indentation removed):
+
+  test-key-ed25519.pem      Appendix B.1.4 (test-key-ed25519, PKCS#8 PEM)
+  test-shared-secret.txt    Appendix B.1.5 (test-shared-secret, base64)
+  test-request.txt          Appendix B.2 (test-request message)
+  b25-signature-base.txt    Appendix B.2.5 (signature base, hmac-sha256)
+  b25-signature-headers.txt Appendix B.2.5 (Signature-Input and Signature, label sig-b25)
+  b26-signature-base.txt    Appendix B.2.6 (signature base, ed25519)
+  b26-signature-headers.txt Appendix B.2.6 (Signature-Input and Signature, label sig-b26)
+
+Files that start with "NOTE: '\' line wrapping per RFC 8792" use RFC 8792 single
+backslash folding; the tests unfold them before use.

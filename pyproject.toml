@@ -1,0 +1,69 @@
+[project]
+name = "sealgate-workspace"
+version = "0.0.0"
+description = "Development workspace for sealgate"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.uv]
+package = false
+default-groups = ["dev"]
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+sealgate = { workspace = true }
+sealgate-server = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-cov",
+    "pytest-xdist",
+    "httpx",
+    "ruff",
+    "ty",
+    "reportlab",
+    "cryptography",
+    "jsonschema",
+    "prometheus-client",
+    "opentelemetry-sdk",
+    "opentelemetry-exporter-otlp",
+    "opentelemetry-instrumentation-fastapi",
+    "sealgate",
+    "sealgate-server",
+    "playwright>=1.65.3",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "S", "RUF", "PL", "D"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["S101", "PLR2004"]
+# Docstring rules (D, Google style) apply only to the public API: api.py, templates/, tools/.
+# Everything else is exempt (the negated patterns below select the exempt files).
+"!packages/sealgate/src/sealgate/{api.py,templates/**,tools/**}" = ["D"]
+
+[tool.ty.environment]
+root = ["packages/sealgate/src", "packages/sealgate-server/src", "packages/sealgate-server/tests"]
+python-version = "3.12"
+
+[tool.pytest.ini_options]
+addopts = "--strict-markers"
+testpaths = ["packages"]
+markers = [
+    "slow: slow tests",
+    "sandbox: tests that exercise the process sandbox",
+    "local_samples: tests that need local sample files outside the repo",
+]
+
+[tool.ty.src]
+include = ["packages", "scripts"]

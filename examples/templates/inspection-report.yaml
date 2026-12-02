@@ -1,0 +1,51 @@
+# Example template for the synthetic corpus (sealgate.tools.fixtures): an A4
+# "Equipment Inspection Report" with two columns of label and value pairs.
+# rect is [x, y, width, height] in PDF user-space points (origin bottom-left); a value
+# belongs to a field when the origin of its first glyph lies inside the rect.
+id: inspection-report
+description: Equipment Inspection Report (synthetic layout)
+allowEncrypted: false
+allowedRawKeywords: []
+allowedRiskPaths: []
+matchers:
+  asset_tag:
+    description: Asset tag, "AT-" and six digits
+    regex: "AT-[0-9]{6}"
+    maxLength: 9
+    normalize: [trim]
+  site_code:
+    description: Site name in capitals and a two-digit site number
+    regex: "{Lu}[{Lu} ]* [0-9]{2}"
+    maxLength: 40
+    normalize: [nfc, collapse_ws]
+fields:
+  - name: report_no
+    rect: [124, 696, 184, 22]
+    required: true
+    matcher: alnum_id
+    expected: true
+  - name: inspection_date
+    rect: [398, 696, 148, 22]
+    required: true
+    matcher: date_iso
+    maxAgeDays: 30
+  - name: site_code
+    rect: [124, 668, 184, 22]
+    required: true
+    matcher: site_code
+    expected: true
+  - name: asset_tag
+    rect: [398, 668, 148, 22]
+    required: true
+    matcher: asset_tag
+  - name: inspector
+    rect: [124, 640, 184, 22]
+    required: true
+    matcher: name_upper
+    expected: true
+  - name: result
+    rect: [398, 640, 148, 22]
+    required: true
+    matcher: free_text
+    enum: [PASSED]
+versions: []

@@ -1,0 +1,83 @@
+# Default field matcher library (locale-neutral).
+# A template field names a matcher ("matcher: email"), may override any key inline,
+# or defines its own matchers in the template's "matchers" section.
+# Keys: regex (full match, `regex` module syntax); placeholders {L} letter, {Lu} capital
+# (any letter for scripts without case), {M} combining mark, {J} zero-width joiners (only
+# with joiners: true) expand from "scripts"; maxLength (checked first); normalize (steps for
+# the cross-check: nfc, trim, collapse_ws, casefold, lower, upper, strip_diacritics,
+# digits_only); date (strptime format, maxAgeDays, maxFutureDays, minYear); hosts (allowed
+# URL hosts); scripts (["Latin"], a list of Unicode script names, or "any"); mixedScripts
+# (false: one script per value, except allowedScriptMixes).
+defaults:
+  scripts: [Latin]
+  mixedScripts: false
+  allowedScriptMixes:
+    - [Han, Hiragana, Katakana]
+    - [Hangul, Han]
+  joiners: false
+
+matchers:
+  name_upper:
+    description: Name in capitals (any letter for scripts without case); words separated by one space
+    regex: "(?=.{2,80}$){Lu}[{Lu}{M}{J}'.\\-]*(?: {Lu}[{Lu}{M}{J}'.\\-]*){0,7}"
+    maxLength: 80
+    normalize: [nfc, collapse_ws, casefold]
+  name:
+    description: Name in any case; words separated by one space
+    regex: "(?=.{2,80}$){L}[{L}{M}{J}'.\\-]*(?: {L}[{L}{M}{J}'.\\-]*){0,7}"
+    maxLength: 80
+    normalize: [nfc, collapse_ws, casefold]
+  place:
+    description: Place name in any case; up to five words separated by one space
+    regex: "{L}[{L}{M}{J}'.\\-]*(?: {L}[{L}{M}{J}'.\\-]*){0,4}"
+    maxLength: 60
+    normalize: [nfc, collapse_ws, casefold]
+  date_iso:
+    description: ISO date yyyy-MM-dd
+    regex: "[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    maxLength: 10
+    normalize: [trim]
+    date:
+      format: "%Y-%m-%d"
+      maxAgeDays: null
+      maxFutureDays: 1
+  date_dmy:
+    description: Date dd/MM/yyyy (ASCII digits only)
+    regex: "[0-9]{2}/[0-9]{2}/[0-9]{4}"
+    maxLength: 10
+    normalize: [trim]
+    date:
+      format: "%d/%m/%Y"
+      maxAgeDays: null
+      maxFutureDays: 1
+  integer:
+    description: Non-negative integer, ASCII digits only
+    regex: "[0-9]{1,18}"
+    maxLength: 18
+    normalize: [trim]
+  alnum_id:
+    description: Identifier of ASCII capitals and digits
+    regex: "[A-Z0-9]{1,40}"
+    maxLength: 40
+    normalize: [trim, upper]
+  email:
+    description: E-mail address (ASCII local part and domain)
+    regex: "[A-Za-z0-9](?:[A-Za-z0-9._%+\\-]{0,62}[A-Za-z0-9])?@(?:[A-Za-z0-9](?:[A-Za-z0-9\\-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]{2,24}"
+    maxLength: 254
+    normalize: [trim, lower]
+  phone_e164:
+    description: International phone number in E.164 form
+    regex: "\\+[1-9][0-9]{7,14}"
+    maxLength: 16
+    normalize: [digits_only]
+  url:
+    description: HTTPS link; the host must be on the allowlist (set "hosts" in the template, empty allows nothing)
+    regex: "https://[A-Za-z0-9.\\-]{1,253}(?::[0-9]{2,5})?(?:/[A-Za-z0-9._~%!$&'()*+,;=:@/\\-]*)?(?:\\?[A-Za-z0-9._~%!$&'()*+,;=:@/?\\-]*)?"
+    maxLength: 2048
+    normalize: [trim]
+    hosts: []
+  free_text:
+    description: Short free text of letters, marks, digits, spaces and common punctuation
+    regex: "[{L}{M}{J}0-9 .,;:!?'\"()/&@#%+\\-]{1,500}"
+    maxLength: 500
+    normalize: [nfc, collapse_ws, casefold]

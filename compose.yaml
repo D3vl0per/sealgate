@@ -1,0 +1,41 @@
+# Example deployment. Put the tokens file and the profile key in ./secrets first
+# (see docs/operations.md). TLS is off in the image: put a TLS-terminating proxy in front,
+# or mount a certificate, set tls.enabled in your own config and mount it at
+# /etc/sealgate/config.yaml.
+services:
+  sealgate:
+    build: .
+    image: sealgate:dev
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - templates:/var/lib/sealgate/templates
+    secrets:
+      - sealgate_tokens
+      - sealgate_profile_key
+    healthcheck:
+      test:
+        - CMD
+        - /app/.venv/bin/python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+secrets:
+  sealgate_tokens:
+    file: ./secrets/sealgate_tokens
+  sealgate_profile_key:
+    file: ./secrets/sealgate_profile_key
+
+volumes:
+  templates:

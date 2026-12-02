@@ -1,0 +1,164 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_FROZEN: "1"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: false
+          version: "0.13.12"
+          # uv-x86_64-unknown-linux-gnu.tar.gz; setup-uv v6.8.0 has no built-in checksum for 0.13.12
+          checksum: "0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee"
+      - run: uv python install 3.12
+      - run: uv sync
+      - run: make lint
+
+  type:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: false
+          version: "0.13.12"
+          # uv-x86_64-unknown-linux-gnu.tar.gz; setup-uv v6.8.0 has no built-in checksum for 0.13.12
+          checksum: "0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee"
+      - run: uv python install 3.12
+      - run: uv sync
+      - run: make type
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: false
+          version: "0.13.12"
+          # uv-x86_64-unknown-linux-gnu.tar.gz; setup-uv v6.8.0 has no built-in checksum for 0.13.12
+          checksum: "0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee"
+      - run: uv python install ${{ matrix.python }}
+      - run: uv sync
+      # make test applies both coverage floors (85 percent sealgate, 80 percent sealgate-server)
+      - run: make test
+      # act has no artifact service by default, so the upload only runs on GitHub
+      - if: ${{ !env.ACT }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-${{ matrix.python }}
+          path: coverage-*.xml
+          if-no-files-found: error
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: false
+          version: "0.13.12"
+          # uv-x86_64-unknown-linux-gnu.tar.gz; setup-uv v6.8.0 has no built-in checksum for 0.13.12
+          checksum: "0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee"
+      - run: uv python install 3.12
+      - run: uv sync
+      - run: make build
+      - name: Install the built wheels into a fresh venv
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/wheel-venv"
+          uv pip install --python "$RUNNER_TEMP/wheel-venv/bin/python" dist/*.whl
+          "$RUNNER_TEMP/wheel-venv/bin/sealgate" --help
+      - if: ${{ !env.ACT }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: false
+          version: "0.13.12"
+          # uv-x86_64-unknown-linux-gnu.tar.gz; setup-uv v6.8.0 has no built-in checksum for 0.13.12
+          checksum: "0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee"
+      - run: uv python install 3.12
+      - run: uv sync
+      - name: Build the image (amd64 only; multi-arch is built by the release workflow)
+        env:
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          REVISION: ${{ github.sha }}
+        run: |
+          VERSION="$(python3 -c 'import tomllib;print(tomllib.load(open("packages/sealgate/pyproject.toml","rb"))["project"]["version"])')"
+          docker build \
+            --build-arg "SOURCE=${SOURCE}" \
+            --build-arg "VERSION=${VERSION}" \
+            --build-arg "REVISION=${REVISION}" \
+            -t sealgate:ci .
+      # Under act the runner is a container that shares the host Docker socket, so bind mount
+      # sources must live on the host. ACT_FLAGS in the Makefile mounts /tmp/act-smoke at the
+      # same path, and TMPDIR points there only under act.
+      - name: Smoke test the image
+        run: |
+          if [ -n "${ACT:-}" ]; then
+            export TMPDIR=/tmp/act-smoke
+          fi
+          scripts/smoke_image.sh sealgate:ci
+
+  ui-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: false
+          version: "0.13.12"
+          # uv-x86_64-unknown-linux-gnu.tar.gz; setup-uv v6.8.0 has no built-in checksum for 0.13.12
+          checksum: "0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee"
+      - run: uv python install 3.12
+      - run: uv sync
+      - run: uv run playwright install --with-deps chromium
+      - run: uv run python scripts/ui_smoke.py

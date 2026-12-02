@@ -1,0 +1,43 @@
+[project]
+name = "sealgate-server"
+version = "0.1.0"
+description = "HTTP API server for sealgate."
+requires-python = ">=3.12"
+readme = "README.md"
+license = "LicenseRef-MPL-2.0-with-Commons-Clause"
+license-files = ["LICENSE", "NOTICE", "licenses/*.txt"]
+dependencies = [
+    "sealgate[integrity]==0.1.0",  # same version as this package; the release checks the tag
+    "fastapi",
+    "uvicorn[standard]",
+    "python-multipart",
+    "pydantic>=2",
+    "pyyaml",
+    "prometheus-client",
+]
+
+[project.urls]
+Homepage = "https://github.com/D3vl0per/sealgate"
+Documentation = "https://github.com/D3vl0per/sealgate/tree/main/docs"
+Source = "https://github.com/D3vl0per/sealgate"
+Issues = "https://github.com/D3vl0per/sealgate/issues"
+
+[project.optional-dependencies]
+otel = [
+    "opentelemetry-sdk",
+    "opentelemetry-exporter-otlp",
+    "opentelemetry-instrumentation-fastapi",
+]
+
+[project.scripts]
+sealgate-server = "sealgate_server.run:main"
+
+[tool.uv.sources]
+sealgate = { workspace = true }  # development: the core package from this checkout
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sealgate_server"]

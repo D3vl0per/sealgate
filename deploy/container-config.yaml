@@ -1,0 +1,24 @@
+# Default configuration baked into the container image at /etc/sealgate/config.yaml.
+# Secrets and templates come from mounts. TLS is off here: terminate TLS in front of the
+# container, or mount a certificate and override this file (see docs/operations.md).
+server:
+  host: 0.0.0.0
+  port: 8080
+tls:
+  enabled: false
+auth:
+  mode: token
+  tokens_file: /run/secrets/sealgate_tokens
+engine:
+  templates_dir: /var/lib/sealgate/templates
+  profile_key_file: /run/secrets/sealgate_profile_key
+  sandbox: { network_isolation: auto }
+ui:
+  enabled: true
+integrity:
+  enabled: false
+metrics:
+  enabled: false
+logging:
+  level: info
+  format: json

@@ -1,0 +1,7 @@
+Source: RFC 9530, "Digest Fields", https://www.rfc-editor.org/rfc/rfc9530.txt
+Retrieved 2026-12-02. Excerpt copied verbatim (only the 3-space page indentation removed):
+
+  b1-response.txt   Appendix B.1, Figure 12 (response with Content-Digest).
+                    Per Appendix A, the content is {"hello": "world"} followed by an LF.
+
+The file uses RFC 8792 single backslash folding; the test unfolds it before use.

@@ -1,0 +1,338 @@
+name: release
+
+# Builds, signs and publishes a tagged release: Python wheels and sdists, a multi-arch container
+# image, SBOMs, Sigstore signatures and SLSA build provenance. The wheels and sdists also go to
+# PyPI.
+#
+# Jobs and privileges:
+#   build    read only: wheels, sdists, Python SBOM, uploaded as a workflow artifact
+#   sign     OIDC + attestations: signs and attests the build artifact files
+#   image    packages + OIDC + attestations: pushes, signs and attests the image
+#   release  contents: write: creates a draft release with every file, then publishes it
+#   pypi     OIDC only, environment pypi: uploads the wheels and sdists with Trusted Publishing
+#
+# Under act (the ACT env var is set) every step that logs in, pushes, signs, attests, creates
+# a release or uploads to PyPI is skipped. act still builds the wheels and sdists, builds the
+# image for amd64 into the local Docker store, writes the SBOMs to sbom/ and passes them
+# between jobs through act's local artifact server (ACT_FLAGS in the Makefile).
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UV_FROZEN: "1"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: false
+          version: "0.13.12"
+          # uv-x86_64-unknown-linux-gnu.tar.gz; setup-uv v6.8.0 has no built-in checksum for 0.13.12
+          checksum: "0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee"
+      - run: uv python install 3.12
+      - name: Check that the tag matches both package versions
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          for p in packages/sealgate/pyproject.toml packages/sealgate-server/pyproject.toml; do
+            v="$(python3 -c 'import sys,tomllib;print(tomllib.load(open(sys.argv[1],"rb"))["project"]["version"])' "$p")"
+            if [ "$v" != "$tag" ]; then
+              if [ -n "${ACT:-}" ]; then
+                echo "act: tag ${GITHUB_REF_NAME} does not match ${p} version ${v}, continuing"
+              else
+                echo "::error::tag ${GITHUB_REF_NAME} does not match ${p} version ${v}"
+                exit 1
+              fi
+            fi
+          done
+      # The build backend and its dependencies are pinned with hashes.
+      - run: uv build --all-packages --build-constraints build-constraints.txt --require-hashes
+      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        id: syft
+      # syft does not look inside wheel archives, so scanning dist/ gives an empty SBOM. Install
+      # the locked runtime dependencies (hash checked) and then the built wheels into a fresh
+      # venv, and scan that.
+      - name: Python SBOM
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: |
+          mkdir -p sbom
+          uv export --no-dev --no-emit-workspace --all-packages \
+            -o "$RUNNER_TEMP/runtime-requirements.txt"
+          uv venv --python 3.12 "$RUNNER_TEMP/sbom-venv"
+          uv pip install --python "$RUNNER_TEMP/sbom-venv/bin/python" \
+            --require-hashes -r "$RUNNER_TEMP/runtime-requirements.txt"
+          uv pip install --python "$RUNNER_TEMP/sbom-venv/bin/python" --no-deps dist/*.whl
+          "$SYFT" "dir:$RUNNER_TEMP/sbom-venv" \
+            --source-name sealgate --source-version "${GITHUB_REF_NAME#v}" \
+            -o cyclonedx-json=sbom/sealgate-python.cdx.json
+          python3 -c 'import json,sys;c=json.load(open(sys.argv[1]))["components"];n=sum(x["type"]=="library" for x in c);print(n,"libraries");sys.exit(n==0)' sbom/sealgate-python.cdx.json
+          ls -l dist sbom
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: python-dist
+          path: |
+            dist/
+            sbom/sealgate-python.cdx.json
+          if-no-files-found: error
+
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: python-dist
+      - run: ls -l dist sbom
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: ${{ !env.ACT }}
+      - name: Sign the wheels and sdists (keyless, GitHub OIDC)
+        if: ${{ !env.ACT }}
+        run: |
+          for f in dist/*.whl dist/*.tar.gz; do
+            cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
+          done
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: ${{ !env.ACT }}
+        with:
+          subject-path: |
+            dist/*.whl
+            dist/*.tar.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !env.ACT }}
+        with:
+          name: python-signatures
+          path: dist/*.sigstore.json
+          if-no-files-found: error
+
+  image:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Image name (registry paths must be lowercase)
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          owner="${OWNER:-local}"
+          echo "IMAGE=ghcr.io/${owner,,}/sealgate" >> "$GITHUB_ENV"
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+      # metadata-action reads repository data from the GitHub API, which needs a token act does
+      # not have. Its tags only feed the pushed build, so it only runs on GitHub too.
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        id: meta
+        if: ${{ !env.ACT }}
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+      # QEMU registers binfmt handlers on the host kernel, so it only runs on GitHub.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: ${{ !env.ACT }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: ${{ !env.ACT }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: ${{ !env.ACT }}
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build
+        if: ${{ !env.ACT }}
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            SOURCE=${{ github.server_url }}/${{ github.repository }}
+            VERSION=${{ env.VERSION }}
+            REVISION=${{ github.sha }}
+          provenance: mode=max
+          sbom: true
+      - name: Build the image locally (act only, amd64, not pushed)
+        if: ${{ env.ACT }}
+        env:
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          REVISION: ${{ github.sha }}
+        run: |
+          docker build --platform linux/amd64 \
+            --build-arg "SOURCE=${SOURCE}" \
+            --build-arg "VERSION=${VERSION}" \
+            --build-arg "REVISION=${REVISION}" \
+            -t sealgate:act-release .
+      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        id: syft
+      # One SBOM per platform manifest of the pushed index. Buildx attestation manifests
+      # (platform unknown/unknown) are skipped. platforms.txt lists "<os-arch> <digest>" lines
+      # for the attest step. A variant is appended to the name except v8 on arm64 (the arm64
+      # default), so the files are image-linux-amd64 and image-linux-arm64.
+      - name: Image SBOMs (one per platform)
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p sbom
+          if [ -n "${ACT:-}" ]; then
+            "$SYFT" docker:sealgate:act-release -o spdx-json=sbom/image-linux-amd64.spdx.json
+          else
+            docker buildx imagetools inspect --raw "${IMAGE}@${DIGEST}" \
+              | jq -r '.manifests[]
+                  | select(.platform.os != "unknown" and .platform.architecture != "unknown")
+                  | "\(.platform.os)-\(.platform.architecture)\(if (.platform.variant // "") == "" or (.platform.architecture == "arm64" and .platform.variant == "v8") then "" else "-" + .platform.variant end) \(.digest)"' \
+              > "$RUNNER_TEMP/platforms.txt"
+            cat "$RUNNER_TEMP/platforms.txt"
+            test -s "$RUNNER_TEMP/platforms.txt"
+            while read -r plat pdigest; do
+              "$SYFT" "registry:${IMAGE}@${pdigest}" -o "spdx-json=sbom/image-${plat}.spdx.json"
+            done < "$RUNNER_TEMP/platforms.txt"
+          fi
+          ls -l sbom
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: ${{ !env.ACT }}
+      - name: Sign the image index (keyless, Rekor public log)
+        if: ${{ !env.ACT }}
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+      - name: Attest each platform SBOM to its platform digest
+        if: ${{ !env.ACT }}
+        run: |
+          while read -r plat pdigest; do
+            cosign attest --yes --type spdxjson \
+              --predicate "sbom/image-${plat}.spdx.json" "${IMAGE}@${pdigest}"
+          done < "$RUNNER_TEMP/platforms.txt"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: ${{ !env.ACT }}
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: image-sbom
+          path: sbom/image-*.spdx.json
+          if-no-files-found: error
+
+  # Runs only after the image is pushed, signed and attested. The release is created as a
+  # draft with every file and published in a separate last step, so a failed upload leaves a
+  # draft and never a partial public release.
+  release:
+    needs: [sign, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: python-dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: ${{ !env.ACT }}
+        with:
+          name: python-signatures
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: image-sbom
+          path: sbom
+      - name: Check the release files
+        run: |
+          ls -l dist sbom
+          n_dist="$(find dist -maxdepth 1 \( -name '*.whl' -o -name '*.tar.gz' \) | wc -l)"
+          n_img="$(find sbom -maxdepth 1 -name 'image-*.spdx.json' | wc -l)"
+          test "$n_dist" -eq 4
+          test -s sbom/sealgate-python.cdx.json
+          if [ -n "${ACT:-}" ]; then
+            test "$n_img" -ge 1
+          else
+            test "$n_img" -ge 2
+            test "$(find dist -maxdepth 1 -name '*.sigstore.json' | wc -l)" -eq "$n_dist"
+          fi
+      # A rerun after a failed upload finds the draft and replaces its files. A release that is
+      # already published is never changed.
+      - name: Create or update the draft release
+        if: ${{ !env.ACT }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          files=(dist/*.whl dist/*.tar.gz dist/*.sigstore.json
+                 sbom/sealgate-python.cdx.json sbom/image-*.spdx.json)
+          if draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$draft" != "true" ]; then
+              echo "::error::release ${GITHUB_REF_NAME} is already published, refusing to change it"
+              exit 1
+            fi
+            gh release upload "$GITHUB_REF_NAME" --clobber "${files[@]}"
+          else
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+              --title "$GITHUB_REF_NAME" --notes "sealgate ${GITHUB_REF_NAME}" "${files[@]}"
+          fi
+      - name: Publish the release
+        if: ${{ !env.ACT }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false
+
+  # Uploads the wheels and sdists that build made and sign signed to PyPI with Trusted
+  # Publishing: PyPI trusts this workflow's OIDC token, so no API token is stored. The action
+  # also uploads PEP 740 attestations. It runs last, because a version uploaded to PyPI can
+  # never be replaced. Protection rules on the pypi environment (required reviewers, tags only)
+  # gate it. skip-existing lets a rerun finish an upload that stopped halfway: the files of this
+  # run that PyPI already has are skipped, the rest are uploaded.
+  pypi:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/p/sealgate
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: python-dist
+      - name: Check the upload files
+        run: |
+          ls -l dist
+          test "$(find dist -maxdepth 1 \( -name '*.whl' -o -name '*.tar.gz' \) | wc -l)" -eq 4
+          test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 4
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        if: ${{ !env.ACT }}
+        with:
+          packages-dir: dist/
+          skip-existing: true

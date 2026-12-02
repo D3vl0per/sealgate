@@ -1,0 +1,111 @@
+# OpenSSF Security Insights, schema 2.2.0 (https://github.com/ossf/security-insights-spec).
+# Checked by scripts/check_security_insights.py (part of `make lint`).
+# The owner is D3vl0per. Image names are lowercase.
+header:
+  schema-version: 2.2.0
+  last-updated: '2026-12-02'
+  last-reviewed: '2026-12-02'
+  url: https://github.com/D3vl0per/sealgate/blob/main/security-insights.yml
+  comment: Hosted copy of this file.
+
+project:
+  name: sealgate
+  homepage: https://github.com/D3vl0per/sealgate
+  administrators:
+    - name: D3vl0per
+      primary: true
+  repositories:
+    - name: sealgate
+      url: https://github.com/D3vl0per/sealgate
+      comment: The only repository. It holds the library, the command line tool, the server and the image build.
+  vulnerability-reporting:
+    reports-accepted: true
+    bug-bounty-available: false
+    policy: https://github.com/D3vl0per/sealgate/blob/main/SECURITY.md
+    comment: >-
+      Reports go through GitHub private vulnerability reporting. No email address is
+      published. Never send real documents or sensitive values.
+    in-scope:
+      - a crafted PDF that gets PASS against an approved template
+      - a parser escape from the sandbox limits, or a crash or hang of the engine or server
+      - field values or document text in a verdict, log line, metric, span or error
+      - token or scope bypass
+      - forged or replayed response signatures or verdict attestations
+      - script injection in the web UI
+      - a release artifact whose signature or provenance verifies but was not built by the release workflow
+    out-of-scope:
+      - signature and certificate trust (sealgate does not validate them by design)
+      - a file that a person allowed on purpose in an approved template
+      - a server run against the operations guide
+      - a dependency bug that sealgate's use does not make exploitable
+  documentation:
+    design: https://github.com/D3vl0per/sealgate/blob/main/docs/design.md
+    detailed-guide: https://github.com/D3vl0per/sealgate/blob/main/docs/operations.md
+    quickstart-guide: https://github.com/D3vl0per/sealgate/blob/main/README.md
+    release-process: https://github.com/D3vl0per/sealgate/blob/main/docs/developer-guide.md#release-process
+    support-policy: https://github.com/D3vl0per/sealgate/blob/main/SECURITY.md#supported-versions
+    signature-verification: https://github.com/D3vl0per/sealgate/blob/main/docs/developer-guide.md#verify-a-release
+
+repository:
+  url: https://github.com/D3vl0per/sealgate
+  status: active
+  bug-fixes-only: false
+  accepts-change-request: true
+  accepts-automated-change-request: true
+  core-team:
+    - name: D3vl0per
+      primary: true
+  license:
+    url: https://github.com/D3vl0per/sealgate/blob/main/LICENSE
+    expression: LicenseRef-MPL-2.0-with-Commons-Clause
+  documentation:
+    contributing-guide: https://github.com/D3vl0per/sealgate/blob/main/CONTRIBUTING.md
+    dependency-management-policy: https://github.com/D3vl0per/sealgate/blob/main/docs/developer-guide.md#dependencies
+    review-policy: https://github.com/D3vl0per/sealgate/blob/main/CONTRIBUTING.md
+    security-policy: https://github.com/D3vl0per/sealgate/blob/main/SECURITY.md
+  release:
+    automated-pipeline: true
+    changelog: https://github.com/D3vl0per/sealgate/releases/tag/v{version}
+    distribution-points:
+      - uri: https://github.com/D3vl0per/sealgate/releases
+        comment: Wheels, sdists, signature bundles and SBOMs are release attachments.
+      - uri: https://pypi.org/project/sealgate/
+        comment: The same wheels and sdists, uploaded with Trusted Publishing and PEP 740 attestations. The server is https://pypi.org/project/sealgate-server/.
+      - uri: ghcr.io/d3vl0per/sealgate
+        comment: Container image for linux/amd64 and linux/arm64.
+    attestations:
+      - name: Python SBOM (CycloneDX)
+        location: https://github.com/D3vl0per/sealgate/releases/download/v{version}/sealgate-python.cdx.json
+        predicate-uri: https://cyclonedx.org/bom
+        comment: Replace {version} with the release version. Locked runtime dependencies plus the built wheels.
+      - name: Image SBOM (SPDX, linux/amd64)
+        location: https://github.com/D3vl0per/sealgate/releases/download/v{version}/image-linux-amd64.spdx.json
+        predicate-uri: https://spdx.dev/Document
+        comment: Replace {version} with the release version. A linux/arm64 SBOM sits next to it. Also attached to the image with cosign.
+      - name: Build provenance
+        location: https://github.com/D3vl0per/sealgate/attestations
+        predicate-uri: https://slsa.dev/provenance/v1
+        comment: SLSA build provenance for wheels, sdists and the image, created by actions/attest-build-provenance. Verify with gh attestation verify.
+  security:
+    assessments:
+      self:
+        comment: No separate assessment is published. The threat model and design notes are in docs/design.md.
+    tools:
+      - name: Dependabot
+        type: SCA
+        rulesets: [default]
+        integration:
+          adhoc: false
+          ci: false
+          release: false
+        results: {}
+        comment: Weekly grouped update pull requests for uv.lock, GitHub Actions pins and Dockerfile base image digests (.github/dependabot.yml).
+      - name: CodeQL
+        type: SAST
+        rulesets: [default]
+        integration:
+          adhoc: true
+          ci: true
+          release: false
+        results: {}
+        comment: Python and GitHub Actions workflow analysis on pull requests, pushes to main and weekly (.github/workflows/codeql.yml). Runs only when the repository is public.
