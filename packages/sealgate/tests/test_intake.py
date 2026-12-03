@@ -29,6 +29,30 @@ def test_intake_flags_trailing_junk_but_allows_whitespace():
     assert codes == ["TRAILING_DATA"]
 
 
+def test_nul_and_long_whitespace_after_the_end_are_trailing_data():
+    base = b"%PDF-1.4\n%%EOF"
+    assert intake(base + b"\r\n", max_bytes=MAX) == []
+    for tail in (b"\n" + b"\x00" * 500, b"\x00", b"\n" + b" " * 100, b"\t" * 40):
+        assert [f["code"] for f in intake(base + tail, max_bytes=MAX)] == ["TRAILING_DATA"], tail[:3]
+
+
+_BODY = b"%PDF-1.4\n1 0 obj\n<< >>\nendobj\n"
+REV = _BODY + b"xref\n0 1\n0000000000 65535 f \ntrailer\n<< >>\nstartxref\n%d\n%%%%EOF\n" % len(_BODY)
+
+
+def test_every_later_end_marker_closes_a_revision():
+    assert intake(REV, max_bytes=MAX) == []
+    update = (
+        b"2 0 obj\n<< >>\nendobj\nxref\n0 1\n0000000000 65535 f \ntrailer\n<< >>\nstartxref\n%d\n%%%%EOF\n"
+    )
+    at = len(REV) + update.index(b"xref")
+    assert intake(REV + update % at, max_bytes=MAX) == []
+    fake = REV + b"HIDDEN_PAYLOAD_" * 25 + b"\n%%EOF\n"
+    assert [f["code"] for f in intake(fake, max_bytes=MAX)] == ["TRAILING_DATA"]
+    pointless = REV + b"HIDDEN_PAYLOAD_" * 25 + b"\nstartxref\n5\n%%EOF\n"
+    assert [f["code"] for f in intake(pointless, max_bytes=MAX)] == ["TRAILING_DATA"]
+
+
 def test_intake_over_max_bytes_rejects():
     findings: list[Finding] = intake(b"%PDF-1.4\n\n\n", max_bytes=10)
     assert [(f["code"], f["severity"]) for f in findings] == [("TOO_LARGE", "REJECT")]

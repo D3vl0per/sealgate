@@ -11,7 +11,7 @@ import math
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 import yaml
 
@@ -29,6 +29,7 @@ class Case(TypedDict):
     expected: Expected | None
     expect_status: str | None
     label: Label
+    expect_codes: NotRequired[list[str]]  # finding codes the verdict must contain
 
 
 class EvalReport(TypedDict):
@@ -38,6 +39,7 @@ class EvalReport(TypedDict):
     confusion: dict[str, dict[str, int]]
     false_pass: list[str]
     false_block: list[str]
+    mismatch: list[str]  # ids whose status differs from expect_status or that miss expect_codes
     by_code: dict[str, int]
     durations_ms: dict[str, dict[str, float]]
 
@@ -79,6 +81,7 @@ KNOWN_ATTACK_CLASSES = frozenset(
         "flate_bomb",
         "truncated",
         "unknown_layout",
+        "mutation",
         "expected_mismatch",
         "field_missing",
         "field_pattern",
@@ -125,15 +128,16 @@ def cases_from_dir(path: Path) -> list[Case]:
         else:
             label = "genuine" if "genuine" in pdf.relative_to(root).parent.parts else "attack"
             status = None
-        cases.append(
-            {
-                "id": rel,
-                "data": pdf.read_bytes(),
-                "expected": expected,
-                "expect_status": status,
-                "label": label,
-            }
-        )
+        case: Case = {
+            "id": rel,
+            "data": pdf.read_bytes(),
+            "expected": expected,
+            "expect_status": status,
+            "label": label,
+        }
+        if manifest is not None and isinstance(manifest[rel].get("expect_codes"), list):
+            case["expect_codes"] = [str(c) for c in manifest[rel]["expect_codes"]]
+        cases.append(case)
     return cases
 
 
@@ -148,6 +152,7 @@ def evaluate(engine: Engine, cases: Iterable[Case], today: dt.date | None = None
     confusion: dict[str, Counter[str]] = {}
     false_pass: list[str] = []
     false_block: list[str] = []
+    mismatch: list[str] = []
     codes: Counter[str] = Counter()
     times: dict[str, list[float]] = {}
     for case in cases:
@@ -160,6 +165,11 @@ def evaluate(engine: Engine, cases: Iterable[Case], today: dt.date | None = None
             false_pass.append(case["id"])
         if case["label"] == "genuine" and status != "PASS":
             false_block.append(case["id"])
+        got = {f["code"] for f in verdict["findings"]}
+        if (case["expect_status"] is not None and status != case["expect_status"]) or not set(
+            case.get("expect_codes", [])
+        ) <= got:
+            mismatch.append(case["id"])
         codes.update(f["code"] for f in verdict["findings"])
         for check, ms in verdict["durationsMs"].items():
             times.setdefault(check, []).append(ms)
@@ -168,6 +178,7 @@ def evaluate(engine: Engine, cases: Iterable[Case], today: dt.date | None = None
         "confusion": {k: dict(sorted(v.items())) for k, v in sorted(confusion.items())},
         "false_pass": false_pass,
         "false_block": false_block,
+        "mismatch": mismatch,
         "by_code": dict(sorted(codes.items())),
         "durations_ms": {
             c: {"p50": _percentile(v, 0.5), "p95": _percentile(v, 0.95), "max": max(v)}
@@ -189,7 +200,8 @@ def render_markdown(report: EvalReport) -> str:
         "# Evaluation report",
         "",
         f"Cases: {report['total']}. False passes: {len(report['false_pass'])}. "
-        f"False blocks: {len(report['false_block'])}.",
+        f"False blocks: {len(report['false_block'])}. "
+        f"Status or code mismatches: {len(report['mismatch'])}.",
         "",
         "## Confusion (expected vs actual status)",
         "",
@@ -205,6 +217,10 @@ def render_markdown(report: EvalReport) -> str:
         "## False blocks",
         "",
         *([f"- {i}" for i in report["false_block"]] or ["None."]),
+        "",
+        "## Mismatches (status or expected codes)",
+        "",
+        *([f"- {i}" for i in report["mismatch"]] or ["None."]),
         "",
         "## Findings by code",
         "",

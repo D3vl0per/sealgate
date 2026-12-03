@@ -25,7 +25,7 @@ ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
 STATUSES = ("pending", "approved")
 LIST_KEYS = ("allowedRawKeywords", "allowedRiskPaths", "versions", "fields")
 STRING_LIST_KEYS = ("allowedRawKeywords", "allowedRiskPaths")
-BOOL_KEYS = ("fieldChecks", "allowEncrypted")
+BOOL_KEYS = ("fieldChecks", "allowEncrypted", "pinSignerCerts")
 RECT_LEN = 4  # [x, y, w, h]
 
 

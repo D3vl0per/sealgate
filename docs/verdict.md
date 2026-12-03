@@ -51,9 +51,15 @@ codes) a level and a handling. The packaged policy is `sealgate/data/signals.yam
 no category knows is `unclassified` and fails closed (critical, malware analysis). The
 level never changes the status.
 
+A failure of the sandboxed worker (check name `worker`) on a request that names a template id
+or brings inline rules is critical with malware analysis, whatever its category says. See
+Signals and handling in [design.md](design.md).
+
 The model assumes an attacker may obtain validly signed documents. A finding inside the
 signed bytes then means the upstream producer can no longer be trusted, so those codes are
-critical. Deviations that legitimate variation can also cause warn instead.
+critical. Deviations that legitimate variation can also cause warn instead. In short: a
+visible content forgery (other fixed text, another line width) gets human review, covert
+data gets critical.
 
 `sealgate signals [FILE]` reads verdicts as JSON lines and reports the first critical signal
 and whether warnings crossed a rate (`--window` default 200, `--warn-threshold` default 5).

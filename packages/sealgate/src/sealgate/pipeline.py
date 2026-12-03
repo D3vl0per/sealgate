@@ -30,7 +30,7 @@ from sealgate.matchers import MatcherLibrary
 from sealgate.observer import Observer, notify_check, notify_verdict
 from sealgate.sandbox import SandboxError, run_worker
 from sealgate.settings import SandboxLimits
-from sealgate.signals import SignalConfig, classify
+from sealgate.signals import WORKER_CHECK, SignalConfig, classify
 from sealgate.types import Expected, Finding, RulesSource, Template, Verdict, Version, finding
 
 SCHEMA_VERSION = 1
@@ -86,6 +86,18 @@ class _Run:
         return out
 
 
+def _bound(req: Request) -> bool:
+    """The request targets a known document type: it names a template id, brings inline
+    rules with at least one field, or only one template is considered. Taken from the
+    request, not from the match (a worker that fails gives no skeleton to match). An unknown
+    template id still counts: the caller expected a known type."""
+    if req.template_id is not None:
+        return True
+    if req.rules_source == "inline":
+        return any(t.get("fields") for t in req.templates)
+    return len(req.templates) == 1
+
+
 def _facts(run: _Run) -> dict[str, Any] | None:
     """Worker facts, or None after a sandbox failure or a parse error (both reported)."""
     req = {
@@ -97,7 +109,7 @@ def _facts(run: _Run) -> dict[str, Any] | None:
     try:
         facts = run.timed("sandbox", run_worker, run.data, req, run.cfg.limits, run.req.cancel)
     except SandboxError as e:
-        run.findings.append(finding("CHECK_ERROR", "QUARANTINE", "structure", str(e)))
+        run.findings.append(finding("CHECK_ERROR", "QUARANTINE", WORKER_CHECK, str(e)))
         return None
     err = objects.parse_error(facts)
     if err:
@@ -187,12 +199,39 @@ def _policy_checks(run: _Run, facts: dict[str, Any], policy: Template) -> None:
     hard = facts.get("hardening")
     run.findings += profile.signature_presence(hard, cast(list[dict[str, Any]], approved))
     if run.matched is not None and run.matched.get("hardening"):
-        if run.cfg.key is None:
+        if run.cfg.key is None:  # a configuration problem: the checks that need no profile still run
             run.findings.append(finding("HARDENING_ERROR", "QUARANTINE", "hardening", "no profile key"))
+            run.findings += profile.check_layout_free(run.data, hard)
         else:
             run.findings += run.timed(
-                "hardening", profile.check, run.data, hard, run.matched["hardening"], run.cfg.key
+                "hardening",
+                profile.check,
+                run.data,
+                hard,
+                run.matched["hardening"],
+                run.cfg.key,
+                run.req.today,
             )
+    elif run.matched is not None:
+        run.findings += profile.check_layout_free(run.data, hard)
+
+
+def _unmatched_checks(run: _Run, facts: dict[str, Any]) -> list[Finding]:
+    """Layout-independent hardening for a skeleton no approved version has, so that changing the
+    structure cannot hide content findings: against the nearest approved profile, else the
+    checks that need none. Findings carry the check name ``hardening-nearest``."""
+    hard = facts.get("hardening")
+    ref = similarity.nearest_profiled(run.req.templates, run.tlsh, run.policy)
+    if ref is None:
+        out = profile.check_layout_free(run.data, hard)
+    elif run.cfg.key is None:
+        out = [finding("HARDENING_ERROR", "QUARANTINE", "hardening", "no profile key")]
+        out += profile.check_layout_free(run.data, hard)
+    else:
+        out = run.timed(
+            "hardening", profile.check_unmatched, run.data, hard, ref["hardening"], run.cfg.key, run.req.today
+        )
+    return [{**f, "check": "hardening-nearest"} for f in out]
 
 
 def _raw_scan(data: bytes, allowed: set[str]) -> tuple[bytes, list[Finding]]:
@@ -227,6 +266,8 @@ def _evaluate(run: _Run) -> None:
     )
     if run.policy is not None:
         _policy_checks(run, facts, run.policy)
+    if run.matched is None:
+        run.findings += _unmatched_checks(run, facts)
 
 
 def _status(findings: list[Finding]) -> Literal["PASS", "QUARANTINE", "REJECT"]:
@@ -282,7 +323,7 @@ def run_detailed(
         "skeletonSha256": r.skeleton,
         "tlshDistance": distance,
         "findings": r.findings,
-        "signal": classify(r.findings, cfg.signals),
+        "signal": classify(r.findings, cfg.signals, bound=_bound(req)),
         "rulesSource": req.rules_source,
         "rulesDigest": sha256_json(req.templates),
         "durationsMs": r.durations,

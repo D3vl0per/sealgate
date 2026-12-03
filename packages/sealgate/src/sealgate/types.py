@@ -54,6 +54,13 @@ class Approval(TypedDict):
     tokenId: NotRequired[str]
 
 
+class Superseded(TypedDict):
+    """Lineage of an approved refresh: the replaced version's id and approval digest."""
+
+    id: str
+    digest: str
+
+
 class Version(TypedDict, total=False):
     """A template version: "pending" candidates have no effect, "approved" ones carry a digest."""
 
@@ -64,6 +71,8 @@ class Version(TypedDict, total=False):
     tlshReference: str
     sampleCount: int
     hardening: dict[str, Any]
+    supersedes: str  # a pending refresh: approving it replaces this version
+    superseded: Superseded  # an approved refresh: the version it replaced
     approval: Approval
 
 
@@ -79,6 +88,7 @@ class Template(TypedDict, total=False):
     allowedRawKeywords: list[str]
     allowedRiskPaths: list[str]
     fieldChecks: bool
+    pinSignerCerts: bool
     versions: list[Version]
 
 

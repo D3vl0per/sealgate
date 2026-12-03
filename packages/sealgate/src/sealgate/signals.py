@@ -35,15 +35,18 @@ from sealgate.types import Finding, Level, Signal, Verdict
 CATEGORY: dict[str, set[str]] = {
     # content inside the signed bytes deviates from the approved issuer output
     "issuer_content": {
-        "RISK_KEY", "RAW_KEYWORD", "ENCRYPTED", "FONT_TABLES", "FONT_ERROR",
+        "RISK_KEY", "RAW_KEYWORD", "ENCRYPTED", "FONT_TABLES", "FONT_ERROR", "FONT_GLYPH",
         "CONTENT_OPS", "CONTENT_LAYOUT", "CONTENT_SIZE",
         "RESOURCE_UNKNOWN", "RESOURCE_COUNT", "IMAGE_PROFILE", "SIG_CMS",
         "OBJECT_KEYWORD", "FLATE_TRAILING", "FLATE_PADDING", "FILE_SIZE", "OBJECT_BUDGET",
-        "UNREFERENCED_OBJECT", "GLYPH_MAPPING",
+        "UNREFERENCED_OBJECT", "GLYPH_MAPPING", "GAP_BYTES", "HARDENING_INCOMPLETE",
     },
     # deviations from a profile learned from samples: legitimate variation produces them
     # too, so by default they warn instead of halting
-    "profile_deviation": {"FONT_GLYPH", "CONTENT_SEQUENCE", "CONTENT_OPERANDS"},
+    "profile_deviation": {
+        "CONTENT_SEQUENCE", "CONTENT_OPERANDS", "GAP_WHITESPACE_KIND", "FONT_GLYPH_UNVERIFIED",
+        "UNSEEN_METADATA_KEY", "SIGNER_CERT_UNSEEN",
+    },
     # caller contract errors: the document is quarantined, but this says nothing about an attack
     "caller_contract": {"EXPECTED_MISSING"},
     # the file parses differently depending on the reader (repaired xref, two bodies per object)
@@ -73,6 +76,19 @@ LEVEL_ORDER = {"none": 0, "warning": 1, "critical": 2}
 HANDLING_ORDER = {"none": 0, "caller_error": 1, "human_review": 2, "malware_analysis": 3}
 SUGGESTED = {"critical": "halt_releases", "warning": "watch_rate", "none": "none"}
 FAIL_CLOSED = {"level": "critical", "handling": "malware_analysis"}
+# Findings with this check name report that the sandboxed worker failed on the document:
+# a crash, a kill, a timeout, a memory or CPU limit, a qpdf abort, a parse error.
+WORKER_CHECK = "worker"
+# Rule: on a template-bound verdict (a template id or inline rules were given) the document
+# was expected to be a known, well-formed type, so a worker failure on it ranks like hidden
+# content (an attacker can make the parser fail on purpose to hide every other finding).
+# Unbound runs keep the category policy (parser_abuse: warning), since there any broken PDF
+# can arrive.
+# Only failures the document can cause rank so; failures of the host (no isolation, the
+# worker could not start, the request was cancelled) keep the category policy. A code listed
+# under "codes" in the signal config keeps that entry instead (an explicit override).
+BOUND_WORKER_FAILURE = {"level": "critical", "handling": "malware_analysis"}
+INFRA_FAILURES = {"spawn_failed", "isolation_unavailable", "cancelled"}
 
 
 class SignalConfigError(ValueError):
@@ -134,9 +150,13 @@ def codes_at_level(level: str, cfg: SignalConfig | None = None) -> set[str]:
     return {c for c in CODE_CATEGORY if _policy(c, cfg)[1] == level}
 
 
-def classify(findings: Iterable[Finding], cfg: SignalConfig | None = None) -> Signal:
+def classify(findings: Iterable[Finding], cfg: SignalConfig | None = None, *, bound: bool = False) -> Signal:
+    """The attack signal of a verdict's findings. `bound`: the request named a template or
+    gave inline rules; then a worker failure the document caused ranks BOUND_WORKER_FAILURE
+    (see above)."""
     cfg = cfg or _default_config()
-    codes = sorted({f["code"] for f in findings if f["severity"] != "INFO"})
+    findings = [f for f in findings if f["severity"] != "INFO"]
+    codes = sorted({f["code"] for f in findings})
     level, handling, cats = "none", "none", set()
     for c in codes:
         cat, lv, hd = _policy(c, cfg)
@@ -145,6 +165,18 @@ def classify(findings: Iterable[Finding], cfg: SignalConfig | None = None) -> Si
             level = lv
         if HANDLING_ORDER.get(hd, 3) > HANDLING_ORDER[handling]:
             handling = hd
+    induced = [
+        f
+        for f in findings
+        if f.get("check") == WORKER_CHECK
+        and f.get("detail") not in INFRA_FAILURES
+        and f["code"] not in cfg.codes
+    ]
+    if bound and induced:
+        if LEVEL_ORDER[BOUND_WORKER_FAILURE["level"]] > LEVEL_ORDER[level]:
+            level = BOUND_WORKER_FAILURE["level"]
+        if HANDLING_ORDER[BOUND_WORKER_FAILURE["handling"]] > HANDLING_ORDER[handling]:
+            handling = BOUND_WORKER_FAILURE["handling"]
     return {
         "level": cast(Level, level),
         "handling": handling,

@@ -8,7 +8,7 @@ approves a candidate or writes a file; the caller saves the returned template.
 """
 
 import copy
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 from sealgate.canonical import sha256_json, sha256_text
 from sealgate.checks.fields import collapse
@@ -16,12 +16,22 @@ from sealgate.checks.intake import intake
 from sealgate.checks.similarity import tlsh_hash
 from sealgate.hardening import learn as learn_profile
 from sealgate.hardening import load_key
+from sealgate.hardening.profile import (
+    FEW_SAMPLES_WARNING,
+    LAYOUT_WARNING,
+    MIN_PIN_SAMPLES,
+    NO_REFERENCE_WARNING,
+    PinError,
+    profile_status,
+    unbounded_layout,
+    unverified_fonts,
+)
 from sealgate.matchers import load_library
 from sealgate.sandbox import SandboxError, run_worker
 from sealgate.settings import Settings
 from sealgate.templates.approval import add_candidates
 from sealgate.templates.induce import FieldReport, induce
-from sealgate.types import Template
+from sealgate.types import Template, Version
 
 
 class LearnError(ValueError):
@@ -35,6 +45,7 @@ class LearnResult(TypedDict):
     added_candidates: list[str]
     skipped: int
     report: list[FieldReport]
+    warnings: NotRequired[list[str]]
 
 
 def _parse(data: bytes, rects: list[dict[str, Any]], settings: Settings) -> dict[str, Any] | None:
@@ -48,7 +59,7 @@ def _parse(data: bytes, rects: list[dict[str, Any]], settings: Settings) -> dict
     return facts if facts.get("ok") else None
 
 
-def learn(  # noqa: PLR0913 (keyword-only options of the public API)
+def learn(  # noqa: PLR0913, PLR0912 (keyword-only options of the public API)
     samples: list[bytes],
     *,
     template: Template | None,
@@ -56,12 +67,21 @@ def learn(  # noqa: PLR0913 (keyword-only options of the public API)
     settings: Settings,
     reference_fonts: dict[str, Any] | None = None,
     harden: bool = True,
+    refresh: bool = False,
+    pin_signer_certs: bool | None = None,
 ) -> LearnResult:
     """Return a new template holding pending candidates for the layouts found in ``samples``.
 
     With ``template=None`` the fields are induced first (InduceError on failure) and the
     report describes them; a given template keeps its fields unchanged and the report is
     empty. Samples that intake rejects or the worker cannot parse are counted as skipped.
+
+    A layout that already has an approved version gets a refresh candidate (which replaces
+    that version when approved) when its profile must be learned again (profile version
+    below the minimum), or for every such layout with ``refresh=True``.
+
+    ``pin_signer_certs`` sets the template option ``pinSignerCerts`` (None keeps it): the
+    profiles then pin the samples' signer certificates and chains.
     """
     key: bytes | None = None
     if harden:
@@ -77,6 +97,9 @@ def learn(  # noqa: PLR0913 (keyword-only options of the public API)
         report = res["report"]
     else:
         tpl = copy.deepcopy(template)
+    if pin_signer_certs is not None:
+        tpl["pinSignerCerts"] = pin_signer_certs
+    pin_certs = bool(tpl.get("pinSignerCerts", False))
 
     rects = [{"name": f["name"], "rect": f["rect"]} for f in tpl.get("fields", [])]
     groups: dict[str, dict[str, Any]] = {}
@@ -100,15 +123,40 @@ def learn(  # noqa: PLR0913 (keyword-only options of the public API)
         )
         g["count"] += 1
         hf = facts.get("hardening")
-        if not hf or "error" in hf:
+        if not hf or "error" in hf or "incomplete" in hf:  # a profile learns from complete facts only
             unhardenable.add(skel)
         else:
             members.setdefault(skel, []).append((data, hf))
 
+    warnings: list[str] = []
     if key is not None:
         for skel, g in groups.items():
             if skel not in unhardenable:
-                g["hardening"] = learn_profile(members[skel], reference_fonts, key)
+                try:
+                    g["hardening"] = learn_profile(
+                        members[skel], reference_fonts, key, pin_signer_certs=pin_certs
+                    )
+                except PinError as e:
+                    raise LearnError(str(e)) from None
+                if len(members[skel]) < MIN_PIN_SAMPLES:
+                    warnings.append(f"layout {skel[:12]}: {FEW_SAMPLES_WARNING}")
+                warnings += [
+                    f"layout {skel[:12]}: {NO_REFERENCE_WARNING.format(fam)}"
+                    for fam in unverified_fonts(g["hardening"])
+                ]
+                warnings += [
+                    f"layout {skel[:12]}: {LAYOUT_WARNING.format(fam, ts)}"
+                    for fam, ts in unbounded_layout(g["hardening"])
+                ]
 
-    added = add_candidates(tpl, list(groups.values()))
-    return {"template": tpl, "added_candidates": added, "skipped": skipped, "report": report}
+    def stale(v: Version) -> bool:
+        return refresh or (key is not None and profile_status(v.get("hardening")) == "learn again")
+
+    added = add_candidates(tpl, list(groups.values()), refresh=stale)
+    return {
+        "template": tpl,
+        "added_candidates": added,
+        "skipped": skipped,
+        "report": report,
+        "warnings": warnings,
+    }

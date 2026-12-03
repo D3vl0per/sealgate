@@ -115,8 +115,9 @@ def test_unknown_code_is_critical():
 
 
 def test_profile_deviation_warns_and_routes_to_human_review():
-    s = classify(f("FONT_GLYPH", "CONTENT_OPERANDS"))
+    s = classify(f("CONTENT_SEQUENCE", "CONTENT_OPERANDS"))
     assert s["level"] == "warning" and s["handling"] == "human_review"
+    assert classify(f("FONT_GLYPH"))["level"] == "critical"  # a glyph that differs from the approved one
 
 
 def test_data_anomalies_are_not_sent_to_malware_analysis():
@@ -128,10 +129,10 @@ def test_data_anomalies_are_not_sent_to_malware_analysis():
 
 def test_signal_levels_are_configurable(tmp_path: Path):
     p = tmp_path / "signals.yaml"
-    p.write_text("codes:\n  FONT_GLYPH: {level: critical}\n", "utf-8")
+    p.write_text("codes:\n  CONTENT_OPERANDS: {level: critical}\n", "utf-8")
     cfg = load_signal_config(p)
-    assert classify(f("FONT_GLYPH"), cfg)["level"] == "critical"
-    assert classify(f("FONT_GLYPH"))["level"] == "warning"
+    assert classify(f("CONTENT_OPERANDS"), cfg)["level"] == "critical"
+    assert classify(f("CONTENT_OPERANDS"))["level"] == "warning"
 
 
 def test_default_config_loads_and_covers_all_categories():
@@ -155,6 +156,9 @@ EXPECTED: dict[str, tuple[str, str, str]] = {
     "CHECK_ERROR": ("parser_abuse", "warning", "malware_analysis"),
     "CONTENT_LAYOUT": ("issuer_content", "critical", "malware_analysis"),
     "CONTENT_OPERANDS": ("profile_deviation", "warning", "human_review"),
+    "FONT_GLYPH_UNVERIFIED": ("profile_deviation", "warning", "human_review"),
+    "UNSEEN_METADATA_KEY": ("profile_deviation", "warning", "human_review"),
+    "SIGNER_CERT_UNSEEN": ("profile_deviation", "warning", "human_review"),
     "CONTENT_OPS": ("issuer_content", "critical", "malware_analysis"),
     "CONTENT_SEQUENCE": ("profile_deviation", "warning", "human_review"),
     "CONTENT_SIZE": ("issuer_content", "critical", "malware_analysis"),
@@ -172,8 +176,11 @@ EXPECTED: dict[str, tuple[str, str, str]] = {
     "FLATE_PADDING": ("issuer_content", "critical", "malware_analysis"),
     "FLATE_TRAILING": ("issuer_content", "critical", "malware_analysis"),
     "FONT_ERROR": ("issuer_content", "critical", "malware_analysis"),
-    "FONT_GLYPH": ("profile_deviation", "warning", "human_review"),
+    "FONT_GLYPH": ("issuer_content", "critical", "malware_analysis"),
     "FONT_TABLES": ("issuer_content", "critical", "malware_analysis"),
+    "GAP_BYTES": ("issuer_content", "critical", "malware_analysis"),
+    "GAP_WHITESPACE_KIND": ("profile_deviation", "warning", "human_review"),
+    "HARDENING_INCOMPLETE": ("issuer_content", "critical", "malware_analysis"),
     "GLYPH_MAPPING": ("issuer_content", "critical", "malware_analysis"),
     "HARDENING_ERROR": ("parser_abuse", "warning", "malware_analysis"),
     "IMAGE_PROFILE": ("issuer_content", "critical", "malware_analysis"),

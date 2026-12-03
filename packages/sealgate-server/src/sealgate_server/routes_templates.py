@@ -29,6 +29,7 @@ from fastapi.responses import JSONResponse, Response
 from python_multipart.multipart import parse_options_header
 from sealgate.api import Engine
 from sealgate.canonical import dumps
+from sealgate.hardening.profile import profile_status, profile_version
 from sealgate.templates import (
     POLICY_KEYS,
     LearnError,
@@ -38,6 +39,7 @@ from sealgate.templates import (
     approve,
     learn,
 )
+from sealgate.templates.approval import check_refresh, refresh_summary
 from sealgate.templates.induce import LARGEST_GROUP_HINT, InduceError, induce
 from sealgate.templates.store import check_id, dump
 from sealgate.types import Template, Version
@@ -207,6 +209,15 @@ def guard_approval(stored: Template | None, body: dict[str, Any]) -> None:
 # --------------------------------------------------------------------------- reading
 
 
+def _profile_summary(v: Version) -> dict[str, Any]:
+    """profileVersion and profile status ("ok", "learn again", "upgrade sealgate", "none")."""
+    prof = v.get("hardening")
+    return {
+        "profileVersion": profile_version(prof) if prof else None,
+        "profile": profile_status(prof),
+    }
+
+
 @router.get("/v1/templates")
 async def list_templates(request: Request) -> Response:
     async def handle() -> Response:
@@ -218,7 +229,12 @@ async def list_templates(request: Request) -> Response:
                     "id": t["id"],
                     "description": t.get("description"),
                     "versions": [
-                        {"id": v["id"], "status": v["status"], "digest": approval_digest(t, v)}
+                        {
+                            "id": v["id"],
+                            "status": v["status"],
+                            "digest": approval_digest(t, v),
+                            **_profile_summary(v),
+                        }
                         for v in t.get("versions", [])
                     ],
                 }
@@ -261,7 +277,11 @@ async def get_version(tid: str, vid: str, request: Request) -> Response:
         raw = cast(dict[str, Any], tpl)
         policy = {k: raw[k] for k in POLICY_KEYS if k in raw}
         digest = await anyio.to_thread.run_sync(approval_digest, tpl, version)
-        return JSONResponse({"version": version, "policy": policy, "digest": digest})
+        body: dict[str, Any] = {"version": version, "policy": policy, "digest": digest}
+        summary = await anyio.to_thread.run_sync(refresh_summary, tpl, vid)
+        if summary is not None:
+            body["refresh"] = summary  # what approving this refresh changes, loosenings listed
+        return JSONResponse(body)
 
     return await _run(handle)
 
@@ -398,7 +418,15 @@ async def learn_template(tid: str, request: Request) -> Response:
         store, lock = engine.store, _lock(request)
         _get(store, _known_id(tid))
         _writable(store)
-        _, samples = await _samples(request, cfg, {})
+        parts, samples = await _samples(request, cfg, {"refresh": 8, "pinSignerCerts": 8})
+        refresh = _BOOLS.get(text_part(parts.get("refresh", b"false"), "refresh").lower())
+        if refresh is None:
+            raise FormError(400, "bad_request", "refresh must be true or false")
+        pin_certs = None
+        if "pinSignerCerts" in parts:
+            pin_certs = _BOOLS.get(text_part(parts["pinSignerCerts"], "pinSignerCerts").lower())
+            if pin_certs is None:
+                raise FormError(400, "bad_request", "pinSignerCerts must be true or false")
         settings = engine.settings
 
         def work() -> dict[str, Any]:
@@ -411,6 +439,8 @@ async def learn_template(tid: str, request: Request) -> Response:
                     template_id=tid,
                     settings=settings,
                     harden=settings.profile_key_path is not None,
+                    refresh=refresh,
+                    pin_signer_certs=pin_certs,
                 )
             except LearnError as e:
                 raise FormError(422, "learn_failed", str(e)) from None
@@ -423,7 +453,11 @@ async def learn_template(tid: str, request: Request) -> Response:
                     if current is None or dumps(current) != dumps(snapshot):
                         raise FormError(409, "template_changed", "the template changed while learning; retry")
                     _put(store, res["template"])
-            return {"added": res["added_candidates"], "skipped": res["skipped"]}
+            return {
+                "added": res["added_candidates"],
+                "skipped": res["skipped"],
+                "warnings": res.get("warnings", []),
+            }
 
         return JSONResponse(await anyio.to_thread.run_sync(work))
 
@@ -433,13 +467,25 @@ async def learn_template(tid: str, request: Request) -> Response:
 # --------------------------------------------------------------------------- approve
 
 
-def _approval_request(raw: bytes) -> tuple[str, str, str]:
-    bad = FormError(400, "bad_request", 'body must be {"as": version id, "by": approver name, "digest": hex}')
+def _approval_request(raw: bytes) -> tuple[str, str, str, bool]:
+    bad = FormError(
+        400,
+        "bad_request",
+        'body must be {"as": version id, "by": approver name, "digest": hex[, "acceptLoosening": bool]}',
+    )
     try:
         data = json.loads(raw)
     except (ValueError, RecursionError):
         raise bad from None
-    if not isinstance(data, dict) or not {"as", "by"} <= set(data) <= {"as", "by", "digest"}:
+    if not isinstance(data, dict) or not {"as", "by"} <= set(data) <= {
+        "as",
+        "by",
+        "digest",
+        "acceptLoosening",
+    }:
+        raise bad
+    accept = data.get("acceptLoosening", False)
+    if not isinstance(accept, bool):
         raise bad
     new_id, by = data["as"], data["by"]
     if not isinstance(new_id, str) or not VERSION_ID_RE.fullmatch(new_id):
@@ -453,7 +499,7 @@ def _approval_request(raw: bytes) -> tuple[str, str, str]:
             "digest_required",
             "digest is required: the candidate's digest from GET /v1/templates/{id}/versions/{cand}",
         )
-    return new_id, by, digest
+    return new_id, by, digest, accept
 
 
 @router.post("/v1/templates/{tid}/versions/{cand}/approve")
@@ -466,7 +512,7 @@ async def approve_version(tid: str, cand: str, request: Request) -> Response:
         kind, _ = parse_options_header(request.headers.get("content-type"))
         if kind != JSON_TYPE:
             raise FormError(415, "unsupported_media_type", "expected application/json")
-        new_id, by, digest = _approval_request(await _read_body(request, cfg.http.max_template_bytes))
+        new_id, by, digest, accept = _approval_request(await _read_body(request, cfg.http.max_template_bytes))
         has_key = engine.settings.profile_key_path is not None
         token_id: str = request.state.token.id
 
@@ -479,8 +525,24 @@ async def approve_version(tid: str, cand: str, request: Request) -> Response:
                     raise FormError(404, "not_found", "no such candidate")
                 if found["status"] != "pending":
                     raise FormError(409, "not_pending", "only pending candidates can be approved")
-                if any(v["id"] == new_id for v in versions):
+                old = found.get("supersedes")  # a refresh may keep the id of the version it replaces
+                if any(v["id"] == new_id for v in versions if v["id"] != old):
                     raise FormError(409, "version_id_in_use", "version id already in use")
+                if old is not None:
+                    try:
+                        check_refresh(versions, found)
+                    except TemplateError as e:
+                        raise FormError(409, "refresh_invalid", str(e)) from None
+                    summary = refresh_summary(tpl, cand) or {}
+                    if summary.get("loosens") and not accept:
+                        n = summary["loosens"]
+                        msg = f"the refresh loosens {n} budget(s): review it, then send acceptLoosening"
+                        err = FormError(409, "refresh_loosens", msg)
+                        err.response = JSONResponse(
+                            {"error": {"code": "refresh_loosens", "message": msg}, "refresh": summary},
+                            status_code=409,
+                        )
+                        raise err
                 if approval_digest(tpl, found) != digest:
                     raise FormError(
                         409, "digest_mismatch", "the candidate or the policy changed since review"
@@ -492,7 +554,7 @@ async def approve_version(tid: str, cand: str, request: Request) -> Response:
                         "profile_key_missing",
                         "approving a hardening profile needs a configured profile key",
                     )
-                version = approve(tpl, cand, new_id, by, token_id=token_id)
+                version = approve(tpl, cand, new_id, by, token_id=token_id, accept_loosening=accept)
                 _put(store, tpl)
                 return version
 

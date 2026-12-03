@@ -23,6 +23,7 @@ from sealgate.hardening import profile as hp
 from sealgate.sandbox import run_worker
 from sealgate.settings import SandboxLimits
 from sealgate.tools import fixtures as fx
+from sealgate.tools.mutate import restore_comments
 
 KEY = bytes(range(32))
 TRAIN = 10
@@ -89,9 +90,10 @@ def _contents(pdf: pikepdf.Pdf) -> Any:
 
 
 def mut(base: bytes, edit: Callable[[pikepdf.Pdf], None]) -> bytes:
+    """The edit, saved by qpdf, with the producer's comments put back."""
     with pikepdf.open(io.BytesIO(base)) as pdf:
         edit(pdf)
-        return _save(pdf)
+        return restore_comments(base, _save(pdf))
 
 
 def _font_swap(pdf: pikepdf.Pdf) -> None:
@@ -197,8 +199,14 @@ def test_genuine_files_have_no_findings(profile: dict[str, Any], genuine: list[b
         assert codes(d, profile) == set()
 
 
-def test_control_rewrite_passes(profile: dict[str, Any], base: bytes) -> None:
-    assert codes(mut(base, lambda pdf: None), profile) == set()
+def test_control_rewrite_is_another_writer(profile: dict[str, Any], base: bytes) -> None:
+    """A resave by another writer (qpdf), with the producer's comments put back, changes no
+    value but every separator: only the separator spelling finding."""
+    data = mut(base, lambda pdf: None)
+    assert data != base
+    found = check(data, facts_of(data), profile, KEY)
+    assert [f["code"] for f in found] == ["GAP_BYTES"]
+    assert "separator spellings" in found[0]["detail"]
 
 
 @pytest.mark.parametrize(
@@ -208,7 +216,7 @@ def test_control_rewrite_passes(profile: dict[str, Any], base: bytes) -> None:
         (_inline_image, "CONTENT_OPS"),
         (_extra_stream, "CONTENT_LAYOUT"),
         (_tounicode_binary, "RESOURCE_UNKNOWN"),
-        (_numeric_operand, "CONTENT_OPERANDS"),
+        (_numeric_operand, "CONTENT_OPS"),
         (_empty_text_run, "CONTENT_SEQUENCE"),
     ],
 )
@@ -254,11 +262,12 @@ def test_tail_must_match_baseline(profile: dict[str, Any], base: bytes, tail: by
     assert "TAIL_MISMATCH" in codes(base + tail, profile)
 
 
-def test_pinned_font_must_stay_byte_identical(base: bytes) -> None:
-    """A font program identical in every training sample is pinned; a re-serialised copy (same
-    glyphs, new bytes) must not pass. The profile is learned from five copies of one document."""
+def test_resaved_subset_font_must_not_pass(base: bytes) -> None:
+    """A subset font (tagged name) is never pinned whole: another document has other glyphs.
+    A re-serialised copy (same glyphs, new bytes) still must not pass: the writer's table
+    layout is learned. The profile is learned from five copies of one document."""
     prof = learn([(base, facts_of(base))] * 5, None, KEY)
-    assert any(x.startswith("font:") for x in prof["fixed"])
+    assert not any(x.startswith("font:") for x in prof["fixed"])
 
     def resave(pdf: pikepdf.Pdf) -> None:
         fs = _font_stream(pdf)
@@ -266,7 +275,8 @@ def test_pinned_font_must_stay_byte_identical(base: bytes) -> None:
         TTFont(io.BytesIO(fs.read_bytes())).save(out)
         _rewrite(fs, out.getvalue())
 
-    assert "FONT_TABLES" in codes(mut(base, resave), prof)
+    found = check(mut(base, resave), facts_of(mut(base, resave)), prof, KEY)
+    assert any(f["code"] == "FONT_TABLES" and "laid out" in f["detail"] for f in found)
 
 
 # ---------------------------------------------------------------- key handling and field values
@@ -275,9 +285,11 @@ def test_wrong_key_fails_closed(profile: dict[str, Any], base: bytes) -> None:
 
 
 def test_missing_or_error_facts_fail_closed(profile: dict[str, Any], base: bytes) -> None:
-    assert [f["code"] for f in check(base, None, profile, KEY)] == ["HARDENING_ERROR"]
+    """Missing facts are the document's doing: HARDENING_INCOMPLETE (critical), not the
+    configuration code HARDENING_ERROR."""
+    assert [f["code"] for f in check(base, None, profile, KEY)] == ["HARDENING_INCOMPLETE"]
     found = check(base, {"error": "ValueError"}, profile, KEY)
-    assert [(f["code"], f["detail"]) for f in found] == [("HARDENING_ERROR", "ValueError")]
+    assert [(f["code"], f["detail"]) for f in found] == [("HARDENING_INCOMPLETE", "ValueError")]
 
 
 def test_load_key(tmp_path: Path) -> None:
@@ -341,9 +353,11 @@ def test_learn_pins_resources_seen_in_every_sample() -> None:
 
     key = b"k" * 32
     raw = b"%PDF-1.7\n%%EOF\n"
-    prof = learn([(raw, facts("aa")), (raw, facts("aa"))], None, key)
+    prof = learn([(raw, facts("aa"))] * 3, None, key)
     assert prof["fixed"] == ["image:" + hp._k(key, "aa")]
     assert prof["tails"] == ["0a"]
+    prof = learn([(raw, facts("aa"))] * 2, None, key)
+    assert prof["fixed"] == []  # fewer than 3 samples: nothing is pinned
     prof = learn([(raw, facts("aa")), (raw, facts("bb"))], None, key)
     assert prof["fixed"] == []
     assert prof["variableImages"]["2x2/8//DeviceGray//FlateDecode/0"]["maxRawBytes"] == 15
@@ -407,7 +421,7 @@ def _sig(**kw: Any) -> dict[str, Any]:
 )
 def test_signature_container_checks(change: dict[str, Any], expected: set[str]) -> None:
     sp = {"count": [1], "slotBytes": [20], "subFilter": ["/x"], "signedAttrs": [["1"]], "unsignedAttrs": []}
-    data = b"x" * 100 + b"/ByteRange"
+    data = b" /ByteRange " + b"x" * 92 + b"\n%%EOF"  # one revision, ending at 110
     got = {f["code"] for f in hp._check_signatures(data, [_sig(**change)], sp)}
     assert got == expected
 
@@ -436,9 +450,9 @@ def test_field_marks_follow_text_position() -> None:
         ("Q", []),
     ]
     m = hf.field_marks(ins, [[124, 696, 184, 22]])
-    assert m[:4] == [True] * 4
+    assert m[:4] == [184.0] * 4  # the width of the field box
     assert m[4:8] == [False] * 4
-    assert m[10:14] == [True] * 4
+    assert m[10:14] == [184.0] * 4
 
 
 def test_sfnt_bytes_outside_tables_are_reported() -> None:
@@ -521,7 +535,7 @@ def test_worker_hardening_flag_off(base: bytes) -> None:
     assert "hardening" not in worker.run(base, _request(hardening=False))
 
 
-def test_collector_failure_is_hardening_error_not_parse_error(
+def test_collector_failure_is_hardening_incomplete_not_parse_error(
     base: bytes, monkeypatch: pytest.MonkeyPatch, profile: dict[str, Any]
 ) -> None:
     def boom(*a: Any, **k: Any) -> None:
@@ -531,7 +545,7 @@ def test_collector_failure_is_hardening_error_not_parse_error(
     result = worker.run(base, _request())
     assert result["ok"] is True
     assert result["hardening"] == {"error": "ZeroDivisionError"}
-    assert [f["code"] for f in check(base, result["hardening"], profile, KEY)] == ["HARDENING_ERROR"]
+    assert [f["code"] for f in check(base, result["hardening"], profile, KEY)] == ["HARDENING_INCOMPLETE"]
 
 
 # ---------------------------------------------------------------- check-level units (hand-built)
@@ -574,7 +588,7 @@ def _font_findings(font: dict[str, Any]) -> list[tuple[str, str]]:
         ({"locaOk": False}, [("FONT_TABLES", "/F loca")]),
         ({"tableBytes": {"post": 21}}, [("FONT_TABLES", "/F post size")]),
         ({"tables": ["cmap"]}, [("FONT_TABLES", "/F table set")]),
-        ({"glyphs": ["g1", "g2", "g3"]}, [("FONT_GLYPH", "/F 2 unknown glyphs")]),
+        ({"glyphs": ["g1", "g2", "g3"]}, [("FONT_GLYPH", "/F 2 glyphs differ from the approved ones")]),
         ({"family": "/Other"}, [("FONT_TABLES", "/Other unknown family")]),
         ({"error": "ValueError"}, [("FONT_ERROR", "/F")]),
     ],
@@ -689,7 +703,7 @@ def _acc_prof(**kw: Any) -> dict[str, Any]:
         "filterChains": {"other": ["/FlateDecode"]},
         "formSequences": ["seq1"],
         "containerMaxBytes": 100,
-        "contentNonInstructionRatioMax": 1.1,
+        "contentExtraBytesMax": 16,
         "sfntUnaccountedMax": 0,
         "glyphBindings": {},
     }
@@ -701,7 +715,7 @@ def _acc_facts(**kw: Any) -> dict[str, Any]:
     facts: dict[str, Any] = {
         "objects": {"kinds": {"dict:/Page": [1, 40]}, "unreferenced": []},
         "resources": [],
-        "content": {"nonInstructionRatio": 1.0},
+        "content": {"pages": [{"decodedBytes": 1000}], "canonicalBytes": 1000},
         "fonts": [],
         "glyphBindings": {},
     }
@@ -772,15 +786,20 @@ def test_flate_padding_and_encoding_and_form_sequence() -> None:
     pinned = _acc_prof(fixed=["other:o"])
     assert _acc(facts=_acc_facts(resources=[rec(flateRatio=9.0)]), prof=pinned) == []
     assert _acc(facts=_acc_facts(resources=[rec(filters=["/LZWDecode"])]))[0][0] == "RESOURCE_UNKNOWN"
-    form = {"obj": 4, "kind": "form", "rawSha": "f", "rawBytes": 5, "formSequence": "seq1"}
+    form = {"obj": 4, "kind": "form", "rawSha": "f", "rawBytes": 5, "formSequence": "seq1", "formOps": {}}
     assert _acc(facts=_acc_facts(resources=[form])) == []
     form["formSequence"] = "seq2"
     assert _acc(facts=_acc_facts(resources=[form])) == [("RESOURCE_UNKNOWN", "form obj 4 sequence")]
 
 
-def test_content_non_instruction_ratio_and_sfnt() -> None:
-    facts = _acc_facts(content={"nonInstructionRatio": 1.2})
-    assert [c for c, _ in _acc(facts=facts)] == ["CONTENT_SIZE"]
+def test_content_extra_bytes_have_a_flat_slack() -> None:
+    """Whitespace and comments in page content: 16 bytes over the samples, however large."""
+
+    def extra(n: int) -> dict[str, Any]:
+        return _acc_facts(content={"pages": [{"decodedBytes": 100_000 + n}], "canonicalBytes": 100_000})
+
+    assert _acc(facts=extra(16)) == []
+    assert _acc(facts=extra(17)) == [("CONTENT_SIZE", "17 non-instruction bytes (comments or filler)")]
 
 
 def test_real_flate_padding_is_detected(profile: dict[str, Any], base: bytes) -> None:
@@ -811,6 +830,24 @@ def test_check_level_codes_from_facts(profile: dict[str, Any], base: bytes) -> N
     assert [f["code"] for f in check(base, warn, profile, KEY)] == ["PARSER_REPAIR"]
     big = json.loads(json.dumps(facts))
     big["content"]["pages"][0]["decodedBytes"] *= 10
+    big["content"]["extraBytes"] = big["content"]["pages"][0]["decodedBytes"]
     found = check(base, big, profile, KEY)
-    assert [(f["code"], f["detail"]) for f in found] == [("CONTENT_SIZE", "page 1")]
+    # ten times the decoded bytes, all of it whitespace and comments: filler, and a page over its size
+    assert sorted(f["detail"].split(" ", 1)[1] for f in found if f["code"] == "CONTENT_SIZE") == [
+        "1",
+        "non-instruction bytes (comments or filler)",
+    ]
+    assert {f["code"] for f in found} == {"CONTENT_SIZE"}
     assert "FILE_SIZE" in {f["code"] for f in check(base + b"\n" * (len(base) * 2), facts, profile, KEY)}
+
+
+def test_whitespace_budgets_have_a_flat_slack() -> None:
+    """16 bytes over the largest sample, with no share of it: a share grows with the data."""
+    big = _acc_facts(
+        gaps={"whitespaceBytes": 4000}, content={"pages": [{"decodedBytes": 9000}], "canonicalBytes": 5000}
+    )
+    small = _acc_facts(gaps={"whitespaceBytes": 10})
+    prof: dict[str, Any] = {}
+    hp.learn_accounting(prof, [(b"x" * 100, big), (b"x" * 100, small)], [big, small])
+    assert prof["gaps"]["whitespaceBytes"] == 4000 + hp.WS_SLACK == 4016
+    assert prof["contentExtraBytesMax"] == 4000 + 16

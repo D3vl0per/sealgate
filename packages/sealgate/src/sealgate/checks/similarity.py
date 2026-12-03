@@ -39,6 +39,25 @@ def nearest(templates: list[Template], h: str | None) -> Nearest | None:
     return best
 
 
+def nearest_profiled(templates: list[Template], h: str | None, policy: Template | None) -> Version | None:
+    """The approved version with a hardening profile nearest by TLSH, among the policy
+    template's own versions only (without distances, the first one). None when there is no
+    policy template or it has no profiled version: another template's profile is never used,
+    since a document could be shaped toward the most lenient one, and a genuine document
+    would be judged by a profile of another document type."""
+    if policy is None:
+        return None
+    pool = [v for v in policy.get("versions", []) if v["status"] == "approved" and v.get("hardening")]
+    best: tuple[int, Version] | None = None
+    for v in pool:
+        d = tlsh_distance(h, v.get("tlshReference"))
+        if d is not None and (best is None or d < best[0]):
+            best = (d, v)
+    if best is not None:
+        return best[1]
+    return pool[0] if pool else None
+
+
 def resolve_policy(
     templates: list[Template], skel_sha: str, expected_id: str | None
 ) -> tuple[Template | None, Version | None]:

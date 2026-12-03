@@ -6,6 +6,10 @@ tampering. Every mutation takes the bytes of a genuine PDF and returns new
 bytes. Payloads are random or placeholder data, never working exploit code.
 Mutations are deterministic: the same input gives the same output.
 
+A mutation that has nothing to work on in a given input (no embedded font, no text
+position, no ToUnicode map) raises `MutationNotApplicable`. `run_mutations` skips those and
+reports them with a short fixed reason; `mutate` lets the exception through.
+
 Signature attacks are out of scope and not included.
 """
 
@@ -18,10 +22,10 @@ import re
 import threading
 import zlib
 from collections.abc import Callable, Iterable, Iterator
-from typing import NamedTuple
+from typing import Any, NamedTuple, cast
 
 import pikepdf
-from fontTools.ttLib import TTFont
+from fontTools.ttLib import TTFont, TTLibError
 from pikepdf import Array, Dictionary, Name, String
 
 from sealgate.tools import fixtures
@@ -30,12 +34,36 @@ RNG_SEED = 7
 MIN_PROGRAM_BYTES = 4
 
 
+class MutationNotApplicable(Exception):
+    """The input has nothing this mutation can change. The message is a short fixed reason."""
+
+
+class Skipped(NamedTuple):
+    """A mutation that did not apply to the input, with a short fixed reason."""
+
+    name: str
+    reason: str
+
+
+class MutationRun(NamedTuple):
+    """Result of `run_mutations`: the variants written and the mutations skipped."""
+
+    variants: list[tuple[str, bytes]]
+    skipped: list[Skipped]
+
+
 class Mutation(NamedTuple):
-    """A named attack variant: its name, a one-line description and the function that applies it."""
+    """A named attack variant and what a learned template must say about it.
+
+    Its name, a one-line description, the function that applies it, the verdict status and
+    the finding codes the verdict must contain (a QUARANTINE also needs a critical signal).
+    """
 
     name: str
     description: str
     fn: Callable[[bytes], bytes]
+    status: str = "QUARANTINE"
+    codes: tuple[str, ...] = ()
 
 
 _state = threading.local()
@@ -47,17 +75,75 @@ def junk(n: int) -> bytes:
     return bytes(rng.getrandbits(8) for _ in range(n))
 
 
-def save(pdf, **kw):
+_LINE_COMMENT = re.compile(rb"%[^\r\n]*(?:\r\n|\r|\n)")
+_XREF_ROW = re.compile(rb"(\d{10}) (\d{5}) n")
+
+
+def _head_comments(data: bytes) -> tuple[int, int]:
+    """Span of the comment lines that follow the %PDF header line."""
+    first = _LINE_COMMENT.match(data)
+    if first is None:
+        return 0, 0
+    a = b = first.end()
+    while (m := _LINE_COMMENT.match(data, b)) is not None and not data.startswith(b"%%EOF", b):
+        b = m.end()
+    return a, b
+
+
+def _trailer_comments(data: bytes) -> list[bytes]:
+    """Comment lines inside the last trailer dictionary."""
+    t = data.rfind(b"trailer")
+    s = data.find(b"startxref", t) if t != -1 else -1
+    return [m.group() for m in _LINE_COMMENT.finditer(data, t, s)] if s != -1 else []
+
+
+def restore_comments(orig: bytes, new: bytes) -> bytes:
+    """Put the producer's comments back into a qpdf rewrite.
+
+    The comment lines after the header and those inside the trailer dictionary come back,
+    with every xref offset and startxref moved to match. A file with an xref stream comes
+    back unchanged (qpdf writes one only when the original had one; its offsets sit in a
+    compressed stream).
+    """
+    t = new.rfind(b"\ntrailer")
+    sx = new.rfind(b"startxref")
+    x = new.rfind(b"\nxref", 0, t)
+    if -1 in (t, sx, x):
+        return new
+    oa, ob = _head_comments(orig)
+    na, nb = _head_comments(new)
+    delta = (ob - oa) - (nb - na)
+    body = new[:na] + orig[oa:ob] + new[nb : x + 1]
+    table = _XREF_ROW.sub(lambda m: b"%010d %s n" % (int(m.group(1)) + delta, m.group(2)), new[x + 1 : t + 1])
+    trailer = new[t + 1 : sx]
+    lt = trailer.find(b"<<")
+    if lt != -1:
+        trailer = (
+            trailer[: lt + 2] + b"\n" + b"".join(_trailer_comments(orig)) + trailer[lt + 2 :].lstrip(b"\r\n")
+        )
+    tail = new[sx:]
+    m = re.match(rb"startxref(\s+)(\d+)", tail)
+    if m is None:
+        return new
+    tail = b"startxref" + m.group(1) + str(int(m.group(2)) + delta).encode() + tail[m.end() :]
+    return body + table + trailer + tail
+
+
+def save(pdf, *, keep_comments: bool = True, **kw):
     """Faithful rewrite: keep stream encodings as they are, so only the attack changes bytes.
 
     A plain pikepdf save normalises `/Filter [/FlateDecode]` to `/FlateDecode`, which changes
-    the skeleton by itself; a careful attacker would not do that.
+    the skeleton by itself; a careful attacker would not do that. qpdf also writes its own
+    comments; with keep_comments the producer's comments of the base file come back (see
+    restore_comments). The separators stay qpdf's: the rewrite by itself gives the separator
+    spelling finding (GAP_BYTES) and nothing else.
     """
     opts = dict(static_id=True, stream_decode_level=pikepdf.StreamDecodeLevel.none, compress_streams=False)
     opts.update(kw)
     b = io.BytesIO()
     pdf.save(b, **opts)
-    return b.getvalue()
+    base = getattr(_state, "base", None)
+    return restore_comments(base, b.getvalue()) if keep_comments and base is not None else b.getvalue()
 
 
 def _a85(raw):
@@ -86,25 +172,53 @@ def rewrite_stream(stream, data):
     encode_like(stream, zlib.compress(data))
 
 
-def font_streams(pdf):
+def font_streams(pdf, keys=("/FontFile", "/FontFile2", "/FontFile3")):
     """Yield the embedded font-program streams of ``pdf``."""
     for o in pdf.objects:
         if isinstance(o, Dictionary) and o.get("/Type") == "/FontDescriptor":
-            for k in ("/FontFile", "/FontFile2", "/FontFile3"):
+            for k in keys:
                 if k in o:
                     yield o[k]
 
 
+def _fonts(pdf, keys=("/FontFile", "/FontFile2", "/FontFile3")):
+    """The embedded font programs (TrueType only with keys=("/FontFile2",)), or not applicable."""
+    found = list(font_streams(pdf, keys))
+    if not found:
+        raise MutationNotApplicable(
+            "no embedded TrueType font program" if keys == ("/FontFile2",) else "no embedded font program"
+        )
+    return found
+
+
+def _first_page(pdf):
+    if len(pdf.pages) == 0:
+        raise MutationNotApplicable("no page")
+    return pdf.pages[0].obj
+
+
 def page_contents(pdf):
     """First content stream of the first page."""
-    c = pdf.pages[0].obj.Contents
-    return c if isinstance(c, pikepdf.Stream) else c[0]
+    c = _first_page(pdf).get("/Contents")
+    if isinstance(c, pikepdf.Array):
+        c = c[0] if len(c) else None
+    if not isinstance(c, pikepdf.Stream):
+        raise MutationNotApplicable("no page content")
+    return c
+
+
+def _tounicode(pdf):
+    """The first ToUnicode map stream, or not applicable."""
+    for o in pdf.objects:
+        if isinstance(o, Dictionary) and isinstance(o.get("/ToUnicode"), pikepdf.Stream):
+            return o.ToUnicode
+    raise MutationNotApplicable("no ToUnicode map")
 
 
 def _rt_font_program_swap(base):
     """Malformed font program (TrueType/CFF parser bugs are a classic Acrobat 0-day class)."""
     with pikepdf.open(io.BytesIO(base)) as pdf:
-        for fs in font_streams(pdf):
+        for fs in _fonts(pdf):
             rewrite_stream(fs, junk(4000))
             fs.Length1 = 4000
         return save(pdf)
@@ -142,10 +256,7 @@ def _rt_inline_image_dct_hex(base):
 def _rt_volatile_key_objstm(base):
     """Like js_under_volatile_key, but written into compressed object streams."""
     with pikepdf.open(io.BytesIO(base)) as pdf:
-        for o in pdf.objects:
-            if isinstance(o, Dictionary) and o.get("/Type") == "/Font" and "/Name" in o:
-                o.Name = Dictionary(S=Name.JavaScript, JS=String("void 0"))
-                break
+        _volatile_ref(pdf, Dictionary(S=Name.JavaScript, JS=String("void 0")))
         return save(
             pdf,
             object_stream_mode=pikepdf.ObjectStreamMode.generate,
@@ -157,7 +268,8 @@ def _rt_volatile_key_objstm(base):
 def _rt_extra_content_stream(base):
     """Page /Contents is a volatile key: turn it into an array with a second, non-text stream."""
     with pikepdf.open(io.BytesIO(base)) as pdf:
-        page = pdf.pages[0].obj
+        page = _first_page(pdf)
+        page_contents(pdf)
         extra = pdf.make_stream(b"q 1 0 0 1 0 0 cm " + b"0 0 m 1 1 l S " * 2000 + b"Q")
         page.Contents = Array([page.Contents, extra])
         return save(pdf)
@@ -178,7 +290,7 @@ def _rt_xmp_metadata(base):
 def _rt_decoder_switch(base):
     """Control: change the font program's decoder chain (e.g. towards JBIG2/JPX-style decoders)."""
     with pikepdf.open(io.BytesIO(base)) as pdf:
-        for fs in font_streams(pdf):
+        for fs in _fonts(pdf):
             raw = fs.read_raw_bytes()
 
             fs.write(base64.a85encode(raw, adobe=True), filter=Array([Name.ASCII85Decode, Name.FlateDecode]))
@@ -188,7 +300,7 @@ def _rt_decoder_switch(base):
 def _rt_aa_in_object_stream(base):
     """Page /AA JavaScript, saved inside compressed object streams (invisible to the raw scan)."""
     with pikepdf.open(io.BytesIO(base)) as pdf:
-        pdf.pages[0].obj.AA = Dictionary(O=Dictionary(S=Name.JavaScript, JS=String("void 0")))
+        _first_page(pdf).AA = Dictionary(O=Dictionary(S=Name.JavaScript, JS=String("void 0")))
         return save(
             pdf,
             object_stream_mode=pikepdf.ObjectStreamMode.generate,
@@ -200,10 +312,7 @@ def _rt_aa_in_object_stream(base):
 def _rt_action_under_volatile_key(base):
     """A JavaScript action dictionary parked under a volatile key (/Name of a font)."""
     with pikepdf.open(io.BytesIO(base)) as pdf:
-        for o in pdf.objects:
-            if isinstance(o, Dictionary) and o.get("/Type") == "/Font" and "/Name" in o:
-                o.Name = Dictionary(S=Name.JavaScript, JS=String("void 0"))
-                break
+        _volatile_ref(pdf, Dictionary(S=Name.JavaScript, JS=String("void 0")))
         return save(pdf)
 
 
@@ -243,7 +352,7 @@ def _rt_incremental_stream_swap(base):
 def _patch_font_bytes(base, patch):
     """Byte-level patch of the embedded TrueType program (no re-serialisation by fontTools)."""
     with pikepdf.open(io.BytesIO(base)) as pdf:
-        for fs in font_streams(pdf):
+        for fs in _fonts(pdf, ("/FontFile2",)):
             ttf = bytearray(fs.read_bytes())
             patch(ttf)
             rewrite_stream(fs, bytes(ttf))
@@ -259,14 +368,17 @@ def _table(ttf, tag):
             return int.from_bytes(ttf[rec + 8 : rec + 12], "big"), int.from_bytes(
                 ttf[rec + 12 : rec + 16], "big"
             )
-    raise KeyError(tag)
+    raise MutationNotApplicable(f"font has no {tag.decode(errors='replace').strip()} table")
 
 
 def _rt_font_glyph_program(base):
     """One byte of a glyph's TrueType hinting program changed in place (bytecode VM bug class)."""
 
     def patch(ttf):
-        tt = TTFont(io.BytesIO(bytes(ttf)))
+        try:
+            tt = TTFont(io.BytesIO(bytes(ttf)))
+        except TTLibError:
+            raise MutationNotApplicable("font program is not readable TrueType") from None
         goff, _ = _table(ttf, b"glyf")
         loca = tt["loca"]
         for gid, name in enumerate(tt.getGlyphOrder()):
@@ -283,7 +395,7 @@ def _rt_font_glyph_program(base):
                 pos = ilen_at + 2 + ilen - 1  # last instruction byte
                 ttf[pos] ^= 0x01
                 return
-        raise RuntimeError("no hinted glyph")
+        raise MutationNotApplicable("no hinted glyph")
 
     return _patch_font_bytes(base, patch)
 
@@ -301,8 +413,11 @@ def _rt_font_table_tamper(base):
 def _rt_font_resave_pinned(base):
     """The pinned font re-serialised by fontTools (same glyphs, different bytes): must not pass."""
     with pikepdf.open(io.BytesIO(base)) as pdf:
-        for fs in font_streams(pdf):
-            tt = TTFont(io.BytesIO(fs.read_bytes()), recalcTimestamp=False)
+        for fs in _fonts(pdf, ("/FontFile2",)):
+            try:
+                tt = TTFont(io.BytesIO(fs.read_bytes()), recalcTimestamp=False)
+            except TTLibError:
+                raise MutationNotApplicable("font program is not readable TrueType") from None
             out = io.BytesIO()
             tt.save(out)
             rewrite_stream(fs, out.getvalue())
@@ -313,11 +428,8 @@ def _rt_font_resave_pinned(base):
 def _rt_tounicode_binary(base):
     """ToUnicode CMap stream replaced by binary data of similar size."""
     with pikepdf.open(io.BytesIO(base)) as pdf:
-        for o in pdf.objects:
-            if isinstance(o, Dictionary) and isinstance(o.get("/ToUnicode"), pikepdf.Stream):
-                tu = o.ToUnicode
-                rewrite_stream(tu, junk(len(tu.read_bytes())))
-                break
+        tu = _tounicode(pdf)
+        rewrite_stream(tu, junk(len(tu.read_bytes())))
         return save(pdf)
 
 
@@ -341,17 +453,26 @@ def _rt_incremental_orphan_stream(base):
     return bytes(out)
 
 
+_TEXT_POSITION = (
+    re.compile(rb"(\d+) (\d+) Tm"),
+    re.compile(rb"(?<![\w.])(-?\d+(?:\.\d+)?)[ \t\r\n]+-?\d+(?:\.\d+)?[ \t\r\n]+(?:Tm|Td|TD)\b"),
+)
+
+
 def _rt_stealth_numeric_operand(base):
     """One position operand gets extra digits (covert numeric channel)."""
     with pikepdf.open(io.BytesIO(base)) as pdf:
-        cs = page_contents(pdf)
-        data = cs.read_bytes()
-        m = re.search(rb"(\d+) (\d+) Tm", data)
-        if m is None:
-            raise ValueError("no text position operator found in the page content")
-        data = data[: m.start(1)] + m.group(1) + b".000137" + data[m.end(1) :]
-        rewrite_stream(cs, data)
-        return save(pdf)
+        c = _first_page(pdf).get("/Contents")
+        streams = (
+            [c] if isinstance(c, pikepdf.Stream) else [x for x in (c or []) if isinstance(x, pikepdf.Stream)]
+        )
+        for cs in streams:  # the first content stream that positions text
+            data = cs.read_bytes()
+            m = next((m for rx in _TEXT_POSITION if (m := rx.search(data)) is not None), None)
+            if m is not None:
+                rewrite_stream(cs, data[: m.start(1)] + m.group(1) + b".000137" + data[m.end(1) :])
+                return save(pdf)
+        raise MutationNotApplicable("no text position operator")
 
 
 def _rt_stealth_empty_text_run(base):
@@ -374,10 +495,7 @@ def _rt_js_volatile_v2_objstm(base):
     """object-stream layout: JS action under a volatile key, object streams preserved."""
     v2 = fixtures.v2_from_v1(base)
     with pikepdf.open(io.BytesIO(v2)) as pdf:
-        for o in pdf.objects:
-            if isinstance(o, Dictionary) and o.get("/Type") == "/Font" and "/Name" in o:
-                o.Name = Dictionary(S=Name.JavaScript, JS=String("void 0"))
-                break
+        _volatile_ref(pdf, Dictionary(S=Name.JavaScript, JS=String("void 0")))
         return save(
             pdf,
             object_stream_mode=pikepdf.ObjectStreamMode.preserve,
@@ -389,10 +507,7 @@ def _rt_js_volatile_v2_objstm(base):
 def _rt_hexname_object_stale_xref(base):
     """JS action written with hex-escaped names (/J#61vaScript, /J#53); byte edit leaves the xref stale."""
     with pikepdf.open(io.BytesIO(base)) as pdf:
-        for o in pdf.objects:
-            if isinstance(o, Dictionary) and o.get("/Type") == "/Font" and "/Name" in o:
-                o.Name = Dictionary(S=Name.JavaScript, JS=String("void 0"))
-                break
+        _volatile_ref(pdf, Dictionary(S=Name.JavaScript, JS=String("void 0")))
         d = save(pdf, object_stream_mode=pikepdf.ObjectStreamMode.disable)
     return d.replace(b"/JavaScript", b"/J#61vaScript").replace(b"/JS ", b"/J#53 ").replace(b"/JS(", b"/J#53(")
 
@@ -429,8 +544,8 @@ def _volatile_ref(pdf, value):
     for o in pdf.objects:
         if isinstance(o, Dictionary) and o.get("/Type") == "/Font" and "/Name" in o:
             o.Name = value
-            return True
-    return False
+            return
+    raise MutationNotApplicable("no font with a /Name key")
 
 
 def _rt_objstm_typed_payload(base):
@@ -516,18 +631,20 @@ def _rt_dup_fake_eof_comment(base):
 def _rt_tounicode_remap(base):
     """One ToUnicode entry remapped, so a drawn glyph extracts as another character."""
     with pikepdf.open(io.BytesIO(base)) as pdf:
-        for o in pdf.objects:
-            if isinstance(o, Dictionary) and isinstance(o.get("/ToUnicode"), pikepdf.Stream):
-                tu = o.ToUnicode
-                text = tu.read_bytes()
-                m = next(
-                    x
-                    for x in re.finditer(rb"<([0-9A-Fa-f]{2,4})>\s*<([0-9A-Fa-f]{4})>", text)
-                    if ord("A") <= int(x.group(2), 16) <= ord("Z")
-                )  # an entry for a capital letter
-                new = f"{(int(m.group(2), 16) + 1) & 0xFFFF:04X}".encode()
-                rewrite_stream(tu, text[: m.start(2)] + new + text[m.end(2) :])
-                break
+        tu = _tounicode(pdf)
+        text = tu.read_bytes()
+        m = next(
+            (
+                x
+                for x in re.finditer(rb"<([0-9A-Fa-f]{2,4})>\s*<([0-9A-Fa-f]{4})>", text)
+                if ord("A") <= int(x.group(2), 16) <= ord("Z")
+            ),
+            None,
+        )  # an entry for a capital letter
+        if m is None:
+            raise MutationNotApplicable("no ToUnicode entry for a capital letter")
+        new = f"{(int(m.group(2), 16) + 1) & 0xFFFF:04X}".encode()
+        rewrite_stream(tu, text[: m.start(2)] + new + text[m.end(2) :])
         return save(pdf)
 
 
@@ -538,8 +655,108 @@ def _rt_named_action_under_volatile_key(base):
         return save(pdf)
 
 
+# ---------------------------------------------------------------- covert channels in legitimate values
+# Byte-level edits that keep the producer's comments and every offset (or let save() restore
+# them): each one hides a few bytes inside a value a reader accepts.
+
+
+def _same_length(base, pattern, change):
+    """Replace the first match of `pattern` by change(match) of the same length."""
+    m = re.search(pattern, base)
+    if m is None:
+        raise MutationNotApplicable(f"nothing matches {pattern!r}")
+    new = change(m)
+    if len(new) != len(m.group()):
+        raise MutationNotApplicable("the edit would change the length")
+    return base[: m.start()] + new + base[m.end() :]
+
+
+def _rt_info_same_length(base):
+    """A document-information string rewritten with other bytes of the same length."""
+    with pikepdf.open(io.BytesIO(base)) as pdf:
+        info = pdf.trailer.get("/Info")
+        if not isinstance(info, Dictionary):
+            raise MutationNotApplicable("no document-information dictionary")
+        values = [bytes(v) for _, v in info.items() if isinstance(v, pikepdf.String)]
+    for value in values:
+        plain = re.escape(b"(" + value + b")")
+        if value and re.search(plain, base) is not None:
+            fill = b"(" + b"Q" * len(value) + b")"
+            return _same_length(base, plain, lambda _m, fill=fill: fill)
+    raise MutationNotApplicable("no document-information string written plainly")
+
+
+def _rt_widths_same_length(base):
+    """The last digit of every /Widths entry of a TrueType font changed (same length)."""
+
+    def change(m):
+        return re.sub(rb"(\d)(?=[ \r\n\]])", lambda d: b"1" if d.group(1) != b"1" else b"2", m.group())
+
+    return _same_length(base, rb"/Widths\s*\[[^\]]*\]", change)
+
+
+def _rt_font_name_growth(base):
+    """A font dictionary's /Name grown by 40 bytes (a name the reader never uses)."""
+    with pikepdf.open(io.BytesIO(base)) as pdf:
+        for o in pdf.objects:
+            if isinstance(o, Dictionary) and o.get("/Type") == "/Font":
+                o.Name = Name("/F" + "X" * 40)
+                return save(pdf)
+    raise MutationNotApplicable("no font dictionary")
+
+
+def _rt_generation_number(base):
+    """The document-information object renumbered to generation 7 (header, xref row, reference)."""
+    with pikepdf.open(io.BytesIO(base)) as pdf:
+        info = pdf.trailer.get("/Info")
+        if not isinstance(info, Dictionary) or not info.is_indirect:
+            raise MutationNotApplicable("no indirect document-information dictionary")
+        num = info.objgen[0]
+    out = _same_length(base, rb"(?<![0-9])%d 0 obj" % num, lambda m: b"%d 7 obj" % num)
+    out = _same_length(out, rb"/Info %d 0 R" % num, lambda m: b"/Info %d 7 R" % num)
+    xr = out.rfind(b"\nxref")
+    if xr == -1:
+        raise MutationNotApplicable("no classic xref table")
+    hdr = re.search(rb"(?<![0-9])%d 7 obj" % num, out)
+    if hdr is None:
+        raise MutationNotApplicable("no plain object header")
+    row = re.compile(rb"%010d 00000 n" % hdr.start())
+    tail = row.sub(b"%010d 00007 n" % hdr.start(), out[xr:], count=1)
+    if tail == out[xr:]:
+        raise MutationNotApplicable("the information object has no plain xref row")
+    return out[:xr] + tail
+
+
+def _rt_deflate_level(base):
+    """The page content recompressed at level 1: same text, another encoder choice."""
+    with pikepdf.open(io.BytesIO(base)) as pdf:
+        c = page_contents(pdf)
+        encode_like(c, zlib.compress(c.read_bytes(), 1))
+        return save(pdf)
+
+
+def _rt_wrapper_whitespace(base):
+    """Whitespace runs inside an ASCII85 stream body (ignored by every decoder)."""
+    with pikepdf.open(io.BytesIO(base)) as pdf:
+        for o in pdf.objects:
+            if not isinstance(o, pikepdf.Stream):
+                continue
+            f = o.get("/Filter")
+            chain = [str(x) for x in f] if isinstance(f, Array) else [str(f)]
+            if chain and chain[0] == "/ASCII85Decode":
+                raw = o.read_raw_bytes()
+                end = raw.find(b"~>")
+                padded = b" \n".join(raw[i : i + 7] for i in range(0, end, 7)) + raw[end:]
+                o.write(padded, filter=cast(Any, f), decode_parms=cast(Any, o.get("/DecodeParms")))
+                return save(pdf)
+    raise MutationNotApplicable("no ASCII85 stream")
+
+
 def _rt_control_resave(base):
-    """Control: faithful rewrite with no change at all. Must PASS, or the other results are confounded."""
+    """Control: rewrite by qpdf with no value changed.
+
+    Its separators are qpdf's, not the producer's: only the separator spelling finding.
+    """
     with pikepdf.open(io.BytesIO(base)) as pdf:
         return save(pdf)
 
@@ -547,7 +764,11 @@ def _rt_control_resave(base):
 def _seeded(fn: Callable[[bytes], bytes]) -> Callable[[bytes], bytes]:
     def run(base: bytes) -> bytes:
         _state.rng = random.Random(RNG_SEED)  # noqa: S311
-        return fn(base)
+        _state.base = base
+        try:
+            return fn(base)
+        finally:
+            _state.base = None
 
     run.__doc__ = fn.__doc__
     return run
@@ -559,7 +780,7 @@ def _ignore_base(fn: Callable[[], bytes]) -> Callable[[bytes], bytes]:
 
 
 _ENTRIES: list[tuple[str, str, Callable[[bytes], bytes]]] = [
-    ("control_resave", "Control: faithful rewrite, no change", _seeded(_rt_control_resave)),
+    ("control_resave", "Control: rewrite by another writer, no value changed", _seeded(_rt_control_resave)),
     ("font_program_swap", "Malformed embedded font program", _seeded(_rt_font_program_swap)),
     (
         "inline_image_dct",
@@ -689,6 +910,12 @@ _ENTRIES: list[tuple[str, str, Callable[[bytes], bytes]]] = [
         "Incremental update replacing only the content stream (JPX inline image)",
         _seeded(_rt_incremental_stream_swap),
     ),
+    ("info_same_length", "Information string rewritten, same length", _seeded(_rt_info_same_length)),
+    ("widths_same_length", "Last digit of every /Widths entry changed", _seeded(_rt_widths_same_length)),
+    ("font_name_growth", "Font /Name grown by 40 bytes", _seeded(_rt_font_name_growth)),
+    ("generation_number", "Information object moved to generation 7", _seeded(_rt_generation_number)),
+    ("deflate_level", "Page content recompressed at another level", _seeded(_rt_deflate_level)),
+    ("wrapper_whitespace", "Whitespace inside an ASCII85 stream body", _seeded(_rt_wrapper_whitespace)),
     ("openaction", "Document-open JavaScript action in the catalog", fixtures.openaction),
     ("embedded_file", "File attachment added", fixtures.embedded_file),
     (
@@ -707,17 +934,95 @@ _ENTRIES: list[tuple[str, str, Callable[[bytes], bytes]]] = [
     ("deep_nesting", "Standalone file with 10000 nested arrays", _ignore_base(fixtures.deep_nesting_pdf)),
 ]
 
-MUTATIONS: dict[str, Mutation] = {n: Mutation(n, d, f) for n, d, f in _ENTRIES}
+# what each mutation must give against the learned golden template: (status, codes)
+EXPECT: dict[str, tuple[str, tuple[str, ...]]] = {
+    "control_resave": ("QUARANTINE", ("GAP_BYTES",)),
+    "font_program_swap": ("QUARANTINE", ("FONT_ERROR",)),
+    "inline_image_dct": ("QUARANTINE", ("CONTENT_OPS",)),
+    "inline_image_dct_hex": ("QUARANTINE", ("CONTENT_OPS",)),
+    "extra_content_stream": ("QUARANTINE", ("CONTENT_LAYOUT",)),
+    "xmp_entity_bomb": ("QUARANTINE", ("RESOURCE_UNKNOWN",)),
+    "decoder_chain_switch": ("QUARANTINE", ("RESOURCE_UNKNOWN",)),
+    "aa_in_object_stream": ("QUARANTINE", ("RISK_KEY",)),
+    "js_under_volatile_key": ("QUARANTINE", ("RISK_KEY",)),
+    "js_volatile_in_objstm": ("QUARANTINE", ("RISK_KEY",)),
+    "font_glyph_program": ("QUARANTINE", ("FONT_GLYPH",)),
+    "font_resave_pinned": ("QUARANTINE", ("FONT_TABLES",)),
+    "font_table_tamper": ("QUARANTINE", ("FONT_TABLES",)),
+    "tounicode_binary": ("QUARANTINE", ("RESOURCE_UNKNOWN",)),
+    "incremental_orphan_stream": ("QUARANTINE", ("EOF_COUNT", "UNREFERENCED_OBJECT")),
+    "stealth_numeric_operand": ("QUARANTINE", ("CONTENT_OPS",)),
+    "stealth_empty_text_run": ("QUARANTINE", ("CONTENT_SEQUENCE",)),
+    "xref_damaged_same_length": ("QUARANTINE", ("PARSER_REPAIR",)),
+    "js_volatile_v2_objstm": ("QUARANTINE", ("RISK_KEY",)),
+    "hexname_object_stale_xref": ("QUARANTINE", ("RISK_KEY",)),
+    "duplicate_object_definition": ("QUARANTINE", ("DUPLICATE_OBJECT",)),
+    "fake_stream_wrapper_dup_catalog": ("QUARANTINE", ("ORPHAN_OBJECT",)),
+    "objstm_typed_payload": ("QUARANTINE", ("OBJECT_BUDGET",)),
+    "info_big_string": ("QUARANTINE", ("OBJECT_BUDGET",)),
+    "volatile_key_in_stream_dict": ("QUARANTINE", ("OBJECT_BUDGET",)),
+    "flate_nul_padding": ("QUARANTINE", ("FLATE_TRAILING",)),
+    "flate_empty_blocks": ("QUARANTINE", ("FLATE_PADDING",)),
+    "content_comments": ("QUARANTINE", ("GAP_BYTES",)),
+    "dup_leading_zero": ("QUARANTINE", ("DUPLICATE_OBJECT",)),
+    "dup_other_generation": ("QUARANTINE", ("DUPLICATE_OBJECT",)),
+    "dup_fake_eof_comment": ("QUARANTINE", ("DUPLICATE_OBJECT",)),
+    "tounicode_remap": ("QUARANTINE", ("GLYPH_MAPPING",)),
+    "named_action_under_volatile_key": ("QUARANTINE", ("RISK_KEY",)),
+    "incremental_stream_swap": ("QUARANTINE", ("EOF_COUNT", "CONTENT_OPS")),
+    "info_same_length": ("QUARANTINE", ("OBJECT_BUDGET",)),
+    "widths_same_length": ("QUARANTINE", ("FONT_TABLES",)),
+    "font_name_growth": ("QUARANTINE", ("OBJECT_BUDGET",)),
+    "generation_number": ("QUARANTINE", ("GAP_BYTES",)),
+    "deflate_level": ("QUARANTINE", ("FLATE_PADDING",)),
+    "wrapper_whitespace": ("QUARANTINE", ("GAP_BYTES",)),
+    "openaction": ("QUARANTINE", ("RISK_KEY",)),
+    "embedded_file": ("QUARANTINE", ("RISK_KEY",)),
+    "orphan_js_after_eof": ("QUARANTINE", ("TRAILING_DATA",)),
+    "polyglot": ("REJECT", ("BAD_HEADER",)),
+    "trailing_junk": ("QUARANTINE", ("TRAILING_DATA",)),
+    "truncated": ("REJECT", ("NO_EOF",)),
+    "flate_bomb": ("QUARANTINE", ("CHECK_ERROR",)),
+    "deep_nesting": ("QUARANTINE", ("PARSE_ERROR",)),
+}
+MUTATIONS: dict[str, Mutation] = {n: Mutation(n, d, f, *EXPECT[n]) for n, d, f in _ENTRIES}
+
+
+def _chosen(names: Iterable[str] | None) -> list[str]:
+    chosen = list(MUTATIONS) if names is None else list(names)
+    unknown = [n for n in chosen if n not in MUTATIONS]
+    if unknown:
+        raise KeyError(f"unknown mutation(s) {unknown}; valid names: {', '.join(MUTATIONS)}")
+    return chosen
 
 
 def mutate(base: bytes, names: Iterable[str] | None = None) -> Iterator[tuple[str, bytes]]:
     """Yield ``(name, mutated_bytes)`` for the chosen mutations (all by default).
 
     Unknown names raise ``KeyError`` listing the valid ones, before anything is yielded.
+    A mutation that cannot be applied to ``base`` raises ``MutationNotApplicable``; use
+    `run_mutations` to skip those instead.
     """
-    chosen = list(MUTATIONS) if names is None else list(names)
-    unknown = [n for n in chosen if n not in MUTATIONS]
-    if unknown:
-        raise KeyError(f"unknown mutation(s) {unknown}; valid names: {', '.join(MUTATIONS)}")
-    for name in chosen:
+    for name in _chosen(names):
         yield name, MUTATIONS[name].fn(base)
+
+
+def run_mutations(base: bytes, names: Iterable[str] | None = None) -> MutationRun:
+    """Apply the chosen mutations (all by default), skipping the ones that do not apply.
+
+    Unknown names raise ``KeyError``. An input that is not a readable PDF raises ``ValueError``.
+    Every other error propagates: only ``MutationNotApplicable`` counts as "does not apply".
+    """
+    chosen = _chosen(names)
+    try:
+        pikepdf.open(io.BytesIO(base)).close()
+    except pikepdf.PdfError:
+        raise ValueError("input is not a readable PDF") from None
+    variants: list[tuple[str, bytes]] = []
+    skipped: list[Skipped] = []
+    for name in chosen:
+        try:
+            variants.append((name, MUTATIONS[name].fn(base)))
+        except MutationNotApplicable as e:
+            skipped.append(Skipped(name, str(e)))
+    return MutationRun(variants, skipped)

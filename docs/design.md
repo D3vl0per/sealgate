@@ -25,6 +25,29 @@ documents that may hold sensitive values reach a malware sandbox only with cause
 gives a wrong recommendation but cannot lose a document. The default thresholds need tuning on real
 traffic.
 
+One rule sits on top of the policy: a failure of the sandboxed worker on a template-bound request
+is critical with malware analysis. A worker failure is a crash, kill, timeout, memory or CPU
+limit, qpdf abort or parse error; its finding (`CHECK_ERROR` or `PARSE_ERROR`) has the check name
+`worker`. Failures of the host (`spawn_failed`, `isolation_unavailable`, `cancelled`) keep the
+category policy, and a code listed under `codes` in the signal config keeps that entry. A request
+is template-bound when it names a template id (also an unknown one) or brings inline rules with at
+least one field. Such a
+document was expected to be a known, well-formed type, and an attacker who makes the parser fail
+on purpose would otherwise hide every other finding behind a warning. Without a template the
+category policy stays (`parser_abuse`: warning), because any broken PDF can arrive there. The
+rule is `BOUND_WORKER_FAILURE` in `sealgate/signals.py`. Binding is read from the request (a
+template id, inline rules, or a store with one template), not from the match, because a worker
+that fails gives no skeleton to match.
+
+Whitespace kinds are graded. An unseen NUL or form feed is critical (`GAP_BYTES`), and so is any
+unseen whitespace value together with whitespace bytes over the learned budget. An isolated
+unseen tab or CR within the budget warns (`GAP_WHITESPACE_KIND`, human review): producers with
+optional blocks write them legitimately, and alone they carry little.
+
+Deployments with more than one template should pass `template_id` on every call. An unbound call
+whose skeleton matches no version has no policy, so the template-specific checks
+(`SIG_MISSING`, the learned gap budget) do not run. The worker-failure rule also needs binding.
+
 ## Sandboxed parsing
 
 The calling process never parses a PDF, because parsers are large, handle hostile input and can
@@ -66,6 +89,166 @@ and [api.md](api.md#reviewing-and-approving-a-candidate).
 Templates and config are YAML, loaded with `safe_load` only, because people review them as diffs
 and want comments. JSON files still load. Template ids cannot name another path, and writes are
 atomic under a lock.
+
+## Unknown layouts keep their content checks
+
+A document matches an approved version by its skeleton. A small structural change, such as one
+new catalog key in an incremental update, gives a new skeleton. Before, such a document got only
+`UNKNOWN_TEMPLATE`, a warning for human review, and every hardening finding it would otherwise
+have had was hidden. An attacker could hide non-zero signature padding or bytes after a stream's
+compressed data that way, and lower the signal from malware analysis to human review.
+
+When no approved version matches, sealgate now runs the hardening checks that do not depend on
+the layout against the nearest approved version of the policy template that has a profile (by
+TLSH). These are the revision count and tail (`EOF_COUNT`,
+`TAIL_MISMATCH`), parser repairs, hidden bytes (`GAP_BYTES`, `FLATE_TRAILING`,
+`FLATE_PADDING`), stream encodings and container budgets, unreferenced objects and the
+signature container. Their findings carry the check name `hardening-nearest`.
+
+Only the policy template's own versions are candidates. A profile of another template is never
+used: an attacker could shape the TLSH of a document toward the most lenient profile, and a
+genuine document would be judged by a profile learned from another document type. When there is
+no policy template, or none of its versions has a profile, the checks that need no profile still
+run: bytes after compressed data, a stream over the hard decode cap, the shape of the signature
+container, and any collector that failed on the document (`HARDENING_INCOMPLETE`). A matched
+version without a profile gets the same.
+
+Resource, font, content and object kind checks are left out, because a new layout differs there
+by design. A content change hidden behind a skeleton change therefore still shows only as
+`UNKNOWN_TEMPLATE`, and the document is quarantined until a person approves a version learned
+from genuine samples. The cost of the subset: the first documents of a legitimate new version
+from a changed producer can get a stronger signal than before, for example `FLATE_PADDING`
+when the compression level changed. We accept that.
+
+## Covert capacity per file
+
+The hardening profile bounds where a genuine-looking file can carry extra bytes. What is left
+for one file, after the version 11 budgets, as an upper bound from the learned slacks of the
+synthetic test corpora (the fuzz seed layouts, 8 samples each):
+
+| Channel | v1 | v2 (object streams) | signed | variable font | unmatched layout |
+|---|---|---|---|---|---|
+| Trailer `/ID` values (form pinned) | 32 B | 32 B | 32 B | 32 B | 32 B |
+| Stray bytes and spelling slack | 20 B | 20 B | 20 B | 20 B | 20 B |
+| Separators off the producer's pattern (file and page content) | 8 B | 8 B | 8 B | 8 B | 8 B |
+| Role byte slack of unpinned roles | 50 B | 66 B | 50 B | 50 B | 50 B |
+| Superseded bodies | 0 | 0 | 16 B | 0 | 0 |
+| Signer certificate and CMS container | 0 | 0 | 64 B | 0 | 0 |
+| ToUnicode text around the map | 0 | 0 | 0 | 8 B | 0 |
+| Whitespace and comments per variable form | 8 B | 8 B | 8 B | 8 B | 8 B |
+| Roles the nearest version lacks | 0 | 0 | 0 | 0 | 256 B |
+| Total hidden | 118 B | 134 B | 198 B | 126 B | 374 B |
+| Visible metadata: variable strings (each, over the longest sample) | up to 32 B or 2x, at most 256 B | same | same | same | same |
+| Unverified new glyphs, no reference font (per new character, plus 384 B once) | about 440 B | same | same | same | same |
+| Varying page instructions outside fields (over the largest sample) | 64 B | 64 B | 64 B | 64 B | 64 B |
+| Instruction operands that vary between the samples (pages, field blocks, forms) | about 3.3 bits per digit, one more integer digit | same | same | same | same |
+| Font tables that follow the glyph set (cmap, post), over the largest sample | 25 percent + 8 B | same | same | same | same |
+| OpenType layout tables that vary between the samples (warning at learn and check) | their full size, bounded per table at the largest sample x 1.5625 + 8 B, never above the reference font's size (GPOS 940 + GSUB 390 + GDEF 62 = 1392 B on the test producer, from samples of 596, 244 and 34 B) | same | same | same | same |
+| Rounding step on fractional positioning numbers (`Td`, `Tm`, `cm`, `re`, path operators) | about 1.58 bits each, at most 32 per document (more: warning) | same | same | same | same |
+| Document dates (Info, XMP, signing time): a year before the samples' earliest to the verify date | log2 of the window in seconds, 26 bits for two years | same | same | same | same |
+| Decimal numbers at a path where every sample had the same places | 1 bit per number ending in a zero | same | same | same | same |
+| FontDescriptor entries derived from the program | within one unit of the last digit, about 1.6 bits each | same | same | same | same |
+| Visible metadata: allowlisted keys no sample had (warning) | 256 B per Info string | same | same | same | same |
+
+The role slack is 8 bytes or 2 percent per role that is not pinned whole (`/Font`,
+`/FontDescriptor`, the trailer, page content dictionaries, object and xref streams); its
+values keep their shapes, so most of it is only reachable through separators, which have
+their own bound. Comments are pinned on these layouts. Variable strings are counted apart:
+readers show them (the document properties), and each keeps the samples' charset. Variable forms (a stamp, a code) keep their operators,
+operand digits and comments; their drawing operators may be 25 percent more, which draws
+visibly. Pinned values, fonts bound to their program and the producer's table layout,
+widths in the producer's spelling, stream encodings at the producer's zlib level and wrapper
+layouts leave no room there. A producer whose samples vary more gets more room in the same
+places: the profile learns from the samples and adds only the slack above.
+
+Not counted: inside a Type 1 or CFF program that varies, a 2 percent size slack (their
+tables are not read).
+
+Unverified new glyphs: without a reference font, a character no sample used brings a glyph
+no sample had, and nothing says what it should look like. Its outline and hinting program
+can carry data within the budget learned from the samples' glyphs (`FONT_GLYPH_UNVERIFIED`):
+a new glyph may have as many points as the most of 1.25 times the largest sample glyph
+and 128, as many contours as the most of the samples' largest and 8, and the new glyphs as
+many bytes of hinting each on average as the most of the samples' mean and 128, one of
+them up to the most of the samples' largest program and 512; all new glyphs together at
+most twice the samples' largest glyph per new character. The samples' `maxp` maxima count
+only for a producer that derives `maxp` from the subset (a subset that copies the full
+font's `maxp` would allow some 850 points). The base is every glyph of the samples'
+programs, drawn or not. Two or three samples show few glyphs, so the fixed floors keep
+genuine new characters from warning. With the floors, a new character admits about 440
+bytes of data (128 points at about 19.4 free bits each, some 310 bytes, plus 128 bytes of
+hinting), plus up to 384 bytes of hinting once per document. Glyphs a subsetter keeps
+through the document font's own GSUB from a glyph the document draws (a ligature, an
+alternate) count as new glyphs the same way, against the budget of the document's new
+characters. A program must be a well-formed
+instruction stream without pushes dropped at once, but push instructions take any bytes
+and the values can be consumed by instructions with no visible effect. A document whose
+text uses no new character has none. `--reference-font` closes the channel: every glyph must then be the
+reference font's glyph for its character.
+
+A file whose skeleton matches no approved version keeps the tight checks of everything the
+nearest version has (roles, fonts, page content, header, separators). Only new roles share
+256 bytes, and it is quarantined for human review in any case.
+
+## Byte accounting
+
+Every byte of a structure sealgate parses is in one of four classes: (a) pinned or hashed,
+equal to the samples' or the reference font's; (b) recomputed or derived and compared;
+(c) bounded by a row of the capacity table above; (d) critical. The freedom column says what
+a writer may still choose.
+
+| Structure | Bytes | Class | Freedom |
+|---|---|---|---|
+| sfnt directory | tags, order, offsets, lengths, checksums, font checksum, padding | b | none: layout learned, checksums recomputed, padding zero |
+| sfnt directory | searchRange, entrySelector, rangeShift | b | none: derived from numTables |
+| Any table, producer whose samples recompile byte for byte (fontTools) | every byte is a field (decompile, compile, compare) | b | the field values, per row below |
+| head | version, revision, magic, flags except bit 1, units, macStyle, PPEM, direction hint, data format | a | none (fewer than 3 samples: reference or samples' value) |
+| head | flags bit 1, indexToLocFormat, font box | b | none when the samples recompute exactly, else within the samples' and reference's extremes (c) |
+| head | created; modified | a | none; a producer that stamps on save (samples differ, or head recompiles byte for byte): modified from the samples' earliest to the verify date (c) |
+| hhea, maxp | every field | a or b | metrics and maxima recomputed from the glyphs (numberOfHMetrics: the glyph count or the compacted count), the rest pinned |
+| OS/2 | every field, bytes past the version's size | a or b | first and last character, Unicode and code page ranges, average width and context recomputed from the subset (ranges: within the samples' and reference's bits), the rest pinned |
+| OS/2 | Unicode and code page range bits | c | a bit the samples and reference set may be cleared: 8 to 16 B at most |
+| name | records and the bytes between them | a | the reference's or samples' records; only a 6 letter subset prefix (the font's tag) on name IDs 1, 4 and 6 |
+| name | which known records, how many times | c | a record may be left out or repeated within the table size: about 10 B |
+| post | header | a | none |
+| post format 2 | glyph names | a | a known glyph keeps its name; a glyph the samples or reference did not name: a name the glyph list reads as its own character (a ligature or component: as at most 4 characters), glyphNNNNN or .notdef, no dot suffix |
+| cmap | version 0, records, subtable lengths | b | none |
+| cmap | subtable language fields | a | 0 or the samples' values |
+| cmap | bytes no record reaches (format 2, 4 and 14 gaps included) | d | none |
+| cmap | mapping values and size | c | within the size row |
+| glyf | glyph identity: points, flags, contours, components, program, metrics | a | known glyphs none; new glyphs without a reference font (c) |
+| glyf | encoding of a known glyph | a or b | the samples' or reference's bytes, or fontTools' packing for a producer that packs so |
+| glyf | stored glyph box | b or a | the points' box, the reference's box, or (no reference) the samples' deviation (c) |
+| glyf, loca | span padding, bytes past the last glyph | d | up to 3 zero bytes |
+| hmtx | per glyph metrics | a | part of the glyph identity |
+| fpgm, prep, cvt | whole table | a | none |
+| gasp | whole table | a | pinned when constant, else the size row (c) |
+| kern, hdmx, vmtx, LTSH, VDMX | bytes outside fields | d | none (round trip) |
+| kern, hdmx, vmtx, LTSH, VDMX | values (VDMX per ratio range and record, kern per subtable header) | a | reference: equal per glyph; else size no larger than the samples' (c) |
+| kern, hdmx, VDMX | which reference records are present | c | a record of the reference may be left out (membership only): 1 bit per record |
+| GDEF, GPOS, GSUB, MATH, BASE, JSTF | whole table | a or c | subset fonts: never pinned, their full size (the samples' largest grown with the glyph count bound squared, never above the reference's table; capacity row, a warning at learn and check); whole programs: pinned when at least 3 samples agree. Not recomputed: the verifier holds no reference program |
+| glyph order | order of glyph ids | b | the producer's trait: by code, by first use, or the reference's order |
+| undrawn glyphs | glyphs no text draws | a | sample glyphs (or a hinting-stripped sample glyph) or the GSUB closure of drawn glyphs: under a pinned GSUB, glyphs the reference's GSUB substitutes in, or (no reference) new glyphs within the unverified glyph budget; their number within the glyph count row (c) |
+| ToUnicode | codespace, entries | a or b | codespaces the samples'; each entry binds a glyph; block counts match their entries, no code twice; entries for codes without a glyph are exactly those codes (one byte codespace); text around the map (c) |
+| FontDescriptor | Ascent, Descent, CapHeight, XHeight, ItalicAngle, FontBBox, MissingWidth, AvgWidth, MaxWidth | b, a or c | derived from the program where the samples are (within one unit of the last written digit), else pinned when 3 samples agree, else digit shapes |
+| simple font | FirstChar, LastChar | b | the /Widths length gives their difference |
+| page content | operator sequence, pinned operands, comments | a | none |
+| page content | every operand but shown text, field blocks included | a or c | names: the samples' at that position (several resource names: a resource of that category, no longer); numbers: digit shapes and decimal places (one rule everywhere), a value constant in every sample (at least 3) pinned, a change warns; a field's property list (BDC, DP) by its shape |
+| page content | shown text in fields; varying instructions | c | field budget; 64 B over the largest sample (text outside fields over it: a warning) |
+| inline image | dictionary spelling with the delimiter before EI, filters, geometry | a | none |
+| JPEG (image XObject, inline) | marker segments a decoder does not need (APPn, COM, ...) | a or c | the samples' markers only, per varying image profile (fixed images lend none); pinned when every sample wrote them the same, else at most the samples' largest per marker |
+| inline image | data | b | every filter has an exact end (A85 `~>`, AHx `>`, Flate, RunLength 128, LZW 257, DCT a marker walk to EOI) with nothing after; CCITTFax refused; encoded bytes within the samples' size; the pixels of a varying image (c) |
+| form XObject | operators, operands, digit shapes, comments | a | names as page content; drawing operators up to 25 percent more, size 64 B more (c) |
+| xref streams | predictor, columns, PNG row filter bytes, object stream indexes | a or b | the producer's; indexes derived from the object stream |
+| xref, object streams, trailer | entries, separators, whitespace, stray and superseded bytes | b or c | the gap rows of the capacity table |
+| xref streams | type 1 entry offsets | c | an offset may point at the end of line before its object, which readers accept: 1 bit per entry, under 1 B for the test layouts; not yet checked |
+| signature | signed attributes | a, b or c | content type and message digest derived, others pinned when 3 samples agree, signing time a date row; unsigned attributes bounded |
+| signature | values after the first in a signed attribute's SET OF | c | within the CMS container slack (64 B) |
+| signature | signer certificate, chain | a or c | with `pinSignerCerts` the samples' certificates and chains (an unseen signer certificate warns: `SIGNER_CERT_UNSEEN`); without it the certificates are bound by the signature validator outside sealgate, the chain pinned when 3 samples agree |
+| numbers in roles | decimal places | a or c | every sample with D places: exactly D, or fewer without a trailing zero |
+| Info and catalog | keys | a | allowlisted metadata keys no sample had: a warning, values within their rules (page label prefixes 64 B in all) (c) |
+| Info and catalog | dates | c | length and form pinned, value from a year before the samples' earliest to the verify date; a date that is no calendar date is critical |
+| any other byte | | d | none |
 
 ## Template induction
 

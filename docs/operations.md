@@ -292,6 +292,10 @@ consumer sees a signature it cannot check:
   with a `PUT` (an invalid file counts as absent).
 - When the templates directory is read-only the server starts and logs a warning. Reads and
   verification work. Writes answer `409 store_read_only`.
+- After an upgrade, run `sealgate templates check DIR` (or read `profile` per version in
+  `GET /v1/templates`). A version marked `learn again` gives `HARDENING_ERROR` on every
+  document until it is learned again and approved; see Profile version in
+  [template-format.md](template-format.md).
 
 ## Signals CLI
 

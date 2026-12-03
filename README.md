@@ -22,14 +22,14 @@ each variable field. Each difference becomes a finding.
 | --- | --- | --- |
 | Intake and size | empty file, over the limit, no header or end marker, encryption, size outside the learned range | `EMPTY` `TOO_LARGE` `BAD_HEADER` `NO_EOF` `ENCRYPTED` `FILE_SIZE` |
 | Raw keywords | risky names in the raw syntax and inside objects, object streams included | `RAW_KEYWORD` `OBJECT_KEYWORD` |
-| Revisions and trailing data | extra incremental updates, bytes after the last end marker | `EOF_COUNT` `TRAILING_DATA` `TAIL_MISMATCH` |
+| Revisions and trailing data | extra incremental updates, bytes after the last end marker, comments and stray bytes between objects | `EOF_COUNT` `TRAILING_DATA` `TAIL_MISMATCH` `GAP_BYTES` |
 | Signature container | slot size, byte range coverage, padding, CMS form, missing signature (structure only) | `SIG_COUNT` `SIG_COVERAGE` `SIG_SLOT` `SIG_PADDING` `SIG_CMS` `SIG_MISSING` |
 | Duplicate and orphan objects | objects two parsers would read differently, repaired structure | `DUPLICATE_OBJECT` `ORPHAN_OBJECT` `UNREFERENCED_OBJECT` `PARSER_REPAIR` `PARSE_ERROR` |
 | Active content and risk paths | scripts, launch actions, attachments, form submit and similar keys | `RISK_KEY` |
 | Layout skeleton | a structure that matches no approved template version | `UNKNOWN_TEMPLATE` `NO_POLICY` |
 | Boilerplate text | changed fixed text outside the field areas | `BOILERPLATE_MISMATCH` |
 | Field rules and expected values | missing field, bad pattern, value not allowed, date out of range, value differs from what the caller expects | `FIELD_MISSING` `FIELD_PATTERN` `FIELD_ENUM` `FIELD_DATE_RANGE` `EXPECTED_MISMATCH` `EXPECTED_MISSING` |
-| Fonts, images, content profile | font tables and glyphs, glyph to character mapping, image properties, page operators and their order, resource counts, object budgets, padded streams | `FONT_TABLES` `FONT_GLYPH` `FONT_ERROR` `GLYPH_MAPPING` `IMAGE_PROFILE` `CONTENT_OPS` `CONTENT_LAYOUT` `CONTENT_SIZE` `CONTENT_SEQUENCE` `CONTENT_OPERANDS` `RESOURCE_COUNT` `RESOURCE_UNKNOWN` `OBJECT_BUDGET` `FLATE_PADDING` `FLATE_TRAILING` `HARDENING_ERROR` |
+| Fonts, images, content profile | font tables and glyphs, glyph to character mapping, image properties, page operators and their order, resource counts, object budgets, padded streams | `FONT_TABLES` `FONT_GLYPH` `FONT_ERROR` `GLYPH_MAPPING` `IMAGE_PROFILE` `CONTENT_OPS` `CONTENT_LAYOUT` `CONTENT_SIZE` `CONTENT_SEQUENCE` `CONTENT_OPERANDS` `RESOURCE_COUNT` `RESOURCE_UNKNOWN` `OBJECT_BUDGET` `FLATE_PADDING` `FLATE_TRAILING` `HARDENING_ERROR` `HARDENING_INCOMPLETE` |
 | Similarity distance | nearest approved version by fuzzy hash, distance reported in `tlshDistance` | `TEMPLATE_HINT` (info) |
 
 Each code is explained in [docs/findings.md](docs/findings.md). The worst finding sets the status

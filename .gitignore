@@ -12,3 +12,5 @@ coverage*.xml
 /demo/
 *.pdf
 !packages/*/tests/fixtures/**/*.pdf
+# Local fuzzing output (fuzz/README.md): corpora, reproducers, value-free summaries.
+.fuzz_out/
