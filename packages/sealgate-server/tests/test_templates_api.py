@@ -9,17 +9,18 @@ import json
 import shutil
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import httpx
 import pytest
 import yaml
+from sealgate.hardening.profile import PROFILE_VERSION_CURRENT
 from sealgate.matchers import load_library
 from sealgate.sandbox import SandboxError
 from sealgate.templates import TemplateError, TemplateStore, approval_digest, approve, load_template
 from sealgate.templates import induce as induce_mod
-from sealgate.types import Template
+from sealgate.types import Template, Version
 from sealgate_server import routes_templates as rt
 from sealgate_server.app import create_app
 from sealgate_server.config import ServerConfig
@@ -160,7 +161,13 @@ async def test_list_and_get(cfg: Callable[..., ServerConfig], store_dir: Path) -
         (item,) = r.json()["templates"]
         assert item["id"] == TID and item["description"] == stored.get("description")
         assert item["versions"] == [
-            {"id": v["id"], "status": v["status"], "digest": approval_digest(stored, v)}
+            {
+                "id": v["id"],
+                "status": v["status"],
+                "digest": approval_digest(stored, v),
+                "profileVersion": PROFILE_VERSION_CURRENT,
+                "profile": "ok",
+            }
             for v in stored["versions"]
         ]
 
@@ -569,7 +576,10 @@ async def test_learn_known_layout_adds_nothing(
             f"/v1/templates/{TID}/learn", headers=bearer("admin"), files=_samples([*v1, b"junk"])
         )
     assert r.status_code == 200, r.text
-    assert r.json() == {"added": [], "skipped": 1}
+    body = r.json()
+    assert {k: body[k] for k in ("added", "skipped")} == {"added": [], "skipped": 1}
+    # the server learns without a reference font: each subset font is named
+    assert [w.split(": ", 1)[1].split(" has ")[0] for w in body["warnings"]] == ["subset font /DejaVuSans"]
     assert _stored(store_dir) == before
 
 
@@ -619,12 +629,30 @@ async def test_version_view_and_listing_expose_digest(
         assert view["version"] == tpl["versions"][-1]
         assert set(view["policy"]) <= set(tpl) and view["policy"]["fields"] == tpl["fields"]
         listed = (await c.get("/v1/templates", headers=bearer("reader"))).json()["templates"][0]
-        assert listed["versions"][-1] == {"id": cand, "status": "pending", "digest": expected}
+        assert listed["versions"][-1] == {
+            "id": cand,
+            "status": "pending",
+            "digest": expected,
+            "profileVersion": PROFILE_VERSION_CURRENT,
+            "profile": "ok",
+        }
         assert (
             await c.get(f"/v1/templates/{TID}/versions/nope", headers=bearer("reader"))
         ).status_code == 404
         r = await c.get(f"/v1/templates/missing-doc/versions/{cand}", headers=bearer("reader"))
         assert r.status_code == 404
+
+
+async def test_listing_shows_a_profile_that_needs_learning_again(
+    cfg: Callable[..., ServerConfig], store_dir: Path
+) -> None:
+    tpl, cand = _with_pending(store_dir)
+    del tpl["versions"][-1]["hardening"]["profileVersion"]  # learned by an older sealgate
+    TemplateStore(store_dir, load_library()).put(tpl)
+    async with client_for(create_app(cfg())) as c:
+        listed = (await c.get("/v1/templates", headers=bearer("reader"))).json()["templates"][0]
+    got = {v["id"]: (v["profileVersion"], v["profile"]) for v in listed["versions"]}
+    assert got[cand] == (1, "learn again")
 
 
 async def test_approve_with_stale_digest_after_concurrent_put_409(
@@ -711,3 +739,54 @@ async def test_approve_hardening_without_profile_key_409(
         r = await _approve(c, TID, tpl["versions"][0]["id"], "layout-x")
     assert r.status_code == 409 and r.json()["error"]["code"] == "profile_key_missing"
     assert {v["status"] for v in _stored(store_dir)["versions"]} == {"pending"}
+
+
+# ------------------------------------------------------------------------- refresh
+
+
+def _with_refresh(store_dir: Path, **changes: Any) -> tuple[Template, str, str]:
+    """A pending copy of the first approved version that supersedes it."""
+    tpl = _stored(store_dir)
+    old = tpl["versions"][0]
+    cand = cast(dict[str, Any], copy.deepcopy(old))
+    cand.pop("approval")
+    cand.update(status="pending", id="cand-refresh", supersedes=old["id"], **changes)
+    tpl["versions"].append(cast(Version, cand))
+    TemplateStore(store_dir, load_library()).put(tpl)
+    return tpl, "cand-refresh", old["id"]
+
+
+async def test_refresh_approval_may_reuse_the_replaced_id(
+    cfg: Callable[..., ServerConfig], store_dir: Path
+) -> None:
+    _, cand, old = _with_refresh(store_dir)
+    digest = _stored(store_dir)["versions"][0]["approval"]["digest"]
+    async with client_for(create_app(cfg())) as c:
+        r = await _approve(c, TID, cand, old, by="a", who="admin")
+    assert r.status_code == 200, r.text
+    ids = [v["id"] for v in _stored(store_dir)["versions"]]
+    assert ids.count(old) == 1 and "cand-refresh" not in ids
+    v = next(v for v in _stored(store_dir)["versions"] if v["id"] == old)
+    assert v["superseded"] == {"id": old, "digest": digest}
+
+
+async def test_refresh_must_keep_the_skeleton_409(cfg: Callable[..., ServerConfig], store_dir: Path) -> None:
+    _, cand, old = _with_refresh(store_dir, skeletonSha256="f" * 64)
+    async with client_for(create_app(cfg())) as c:
+        r = await _approve(c, TID, cand, old, by="a", who="admin")
+    assert r.status_code == 409 and r.json()["error"]["code"] == "refresh_invalid"
+
+
+async def test_learn_with_refresh(
+    cfg: Callable[..., ServerConfig], corpus: Path, manifest: list[dict[str, Any]], store_dir: Path
+) -> None:
+    v1 = _genuine(corpus, manifest, "v1")[:4]
+    async with client_for(create_app(cfg())) as c:
+        url = f"/v1/templates/{TID}/learn"
+        r = await c.post(url, headers=bearer("admin"), files=_samples(v1), data={"refresh": "maybe"})
+        assert r.status_code == 400
+        r = await c.post(url, headers=bearer("admin"), files=_samples(v1))
+        assert r.status_code == 200 and r.json()["added"] == []
+        r = await c.post(url, headers=bearer("admin"), files=_samples(v1), data={"refresh": "true"})
+        assert r.status_code == 200, r.text
+        assert [a.endswith("-refresh") for a in r.json()["added"]] == [True]

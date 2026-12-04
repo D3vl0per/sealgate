@@ -12,8 +12,11 @@ import pytest
 import yaml
 from sealgate.cli import main
 from sealgate.hardening import load_key
+from sealgate.hardening.profile import signature_presence
+from sealgate.matchers import load_library
 from sealgate.settings import SettingsError, load_settings
 from sealgate.templates import TemplateStore
+from sealgate.templates.approval import approval_digest
 from sealgate.tools import fixtures
 from sealgate.tools.mutate import MUTATIONS
 
@@ -218,6 +221,67 @@ def test_learn_approve_verify_flow(
     assert main(["learn", str(samples), *base, "--no-hardening", "--reference-font", "bad"]) == USAGE
 
 
+def test_profile_upgrade_path(
+    corpus: Path, samples: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An approved version 1 profile, then templates check says "learn again",
+    then learn adds a refresh candidate, approving it replaces the version, and the held-out
+    sample passes again."""
+    templates, keyfile = tmp_path / "templates", tmp_path / "k"
+    assert main(["keygen", str(keyfile)]) == 0
+    tid = ["--templates", str(templates), "--id", "up-doc"]
+    base = [*tid, "--profile-key", str(keyfile)]
+    font = ["--reference-font", f"DejaVuSans={fixtures.find_font()}"]
+    capsys.readouterr()
+    assert main(["learn", str(samples), *base, *font]) == 0
+    cand = json.loads(capsys.readouterr().out)["added"][0]
+    assert main(["approve", *tid, "--candidate", cand, "--as", "v1", "--by", "tester"]) == 0
+    # make it a version 1 profile, approved as such
+    store = TemplateStore(templates, load_library())
+    tpl = store.get("up-doc")
+    v = tpl["versions"][0]
+    v["hardening"].pop("profileVersion")
+    v["approval"]["digest"] = approval_digest(tpl, v)
+    store.put(tpl)
+    held_out = next(
+        corpus / e["id"]
+        for e in _manifest(corpus)
+        if e["cls"] == "genuine" and e["layout"] == "v1" and not (samples / Path(e["id"]).name).exists()
+    )
+    verify = ["verify", str(held_out), "--templates", str(templates), "--profile-key", str(keyfile)]
+    capsys.readouterr()
+    assert main(["templates", "check", str(templates)]) == 1
+    assert "learn again" in capsys.readouterr().out
+    main([*verify, "--today", TODAY])
+    assert "HARDENING_ERROR" in {f["code"] for f in json.loads(capsys.readouterr().out)["findings"]}
+    assert main(["learn", str(samples), *base, *font]) == 0
+    added = json.loads(capsys.readouterr().out)["added"]
+    assert len(added) == 1 and added[0].endswith("-refresh")
+    assert main(["learn", str(samples), *base, *font]) == 0  # no second refresh while one is pending
+    assert json.loads(capsys.readouterr().out)["added"] == []
+    assert main(["approve", *tid, "--candidate", added[0], "--as", "v1", "--by", "tester"]) == 0
+    tpl = TemplateStore(templates, load_library()).get("up-doc")
+    assert [(x["id"], x["status"]) for x in tpl["versions"]] == [("v1", "approved")]
+    assert "supersedes" not in tpl["versions"][0]
+    capsys.readouterr()
+    assert main(["templates", "check", str(templates)]) == 0
+    capsys.readouterr()
+    assert main([*verify, "--today", TODAY]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "PASS"
+    # --refresh asks for a new candidate even when the profile is current
+    assert main(["learn", str(samples), *base, *font, "--refresh"]) == 0
+    assert json.loads(capsys.readouterr().out)["added"][0].endswith("-refresh")
+
+
+def test_signature_presence_reads_the_version_first() -> None:
+    newer = {"hardening": {"profileVersion": 99, "signatures": "another shape"}}
+    older = {"hardening": {"signatures": {"count": [1]}}}
+    broken = {"hardening": {"signatures": {"count": "x"}}}
+    facts = {"signatures": []}
+    assert signature_presence(facts, [newer, broken]) == []
+    assert [f["code"] for f in signature_presence(facts, [newer, older])] == ["SIG_MISSING"]
+
+
 def test_approve_requires_by_and_known_candidate(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     base = ["approve", "--templates", str(tmp_path), "--id", "x-doc", "--candidate", "cand-1", "--as", "v1"]
     assert main(base) == USAGE
@@ -244,7 +308,44 @@ def test_mutate(corpus: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     assert not (tmp_path / "m").exists()
     name = next(iter(MUTATIONS))
     assert main(["mutate", str(f), "--out", str(tmp_path / "m"), "--only", name]) == 0
-    assert [p.name for p in (tmp_path / "m").iterdir()] == [f"{name}.pdf"]
+    assert sorted(p.name for p in (tmp_path / "m").iterdir()) == sorted([f"{name}.pdf", "manifest.json"])
+    assert json.loads(capsys.readouterr().out)["skipped"] == []
+    manifest = json.loads((tmp_path / "m" / "manifest.json").read_text())
+    m = MUTATIONS[name]
+    assert manifest["fixtures"] == [
+        {
+            "id": f"{name}.pdf",
+            "cls": "genuine" if m.status == "PASS" else "mutation",
+            "expect_status": m.status,
+            "expect_codes": list(m.codes),
+        }
+    ]
+
+
+def test_mutate_skips_what_does_not_apply(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    bare = tmp_path / "bare.pdf"
+    bare.write_bytes(
+        fixtures.minimal_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+            ]
+        )
+    )
+    out = tmp_path / "m"
+    assert main(["mutate", str(bare), "--out", str(out), "--only", "font_glyph_program,trailing_junk"]) == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["written"] == ["trailing_junk.pdf"]
+    assert rep["skipped"] == [{"name": "font_glyph_program", "reason": "no embedded TrueType font program"}]
+    assert sorted(p.name for p in out.iterdir()) == ["manifest.json", "trailing_junk.pdf"]
+    assert main(["mutate", str(bare), "--out", str(tmp_path / "n"), "--only", "font_glyph_program"]) == USAGE
+    assert "no mutation could be applied" in capsys.readouterr().err
+    assert not (tmp_path / "n").exists()
+    junk = tmp_path / "junk.pdf"
+    junk.write_bytes(b"not a pdf")
+    assert main(["mutate", str(junk), "--out", str(tmp_path / "j")]) == USAGE
+    assert "readable PDF" in capsys.readouterr().err
 
 
 def test_eval_json_and_md(corpus: Path, tdir: str, key: str, capsys: pytest.CaptureFixture[str]) -> None:

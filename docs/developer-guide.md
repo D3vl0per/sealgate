@@ -80,6 +80,20 @@ docs/  scripts/  examples/
 7. Write the test: a case that triggers the code and one that must not. Add a mutation (below)
    if an attacker could produce the case.
 
+### Hardening facts and the profile version
+
+Raise `PROFILE_VERSION_CURRENT` in `hardening/profile.py` (and usually `PROFILE_VERSION_MIN`)
+whenever a change alters what the profile measures or how a key is computed. Otherwise profiles
+learned before the change are compared against facts that mean something else, which gives
+false positives or, worse, checks that silently pass. Raising `PROFILE_VERSION_MIN` makes every
+older profile give `HARDENING_ERROR` until it is learned again, so say so in the release notes.
+
+A collector in `hardening/facts.py` runs on hostile input. Check the type of every value it
+reads (`_array`, `_ints`, `isinstance`), decode streams with `read_bounded`, and let a failure
+raise: `collect` records it under `incomplete`, the profile check reports
+`HARDENING_INCOMPLETE` (critical) and skips only the checks that read that collector's facts.
+Never catch a failure in a way that returns less than the document would otherwise get.
+
 ## Add a matcher
 
 1. Add an entry under `matchers:` in `sealgate/data/matchers.yaml` with `description`, `regex`,
@@ -100,11 +114,18 @@ evaluation set.
 
 1. Write a function `bytes -> bytes` in `tools/mutate.py`. Wrap it with `_seeded(...)` so the
    random generator is reseeded for every run. Use `save()` to rewrite files, so only the
-   attack changes bytes.
-2. Add `(name, description, fn)` to `_ENTRIES`. The name is lowercase with underscores.
+   attack changes bytes: it keeps stream encodings and puts the producer's comments back
+   (`restore_comments`). The rewrite alone gives one finding, the separator spelling
+   (`GAP_BYTES`): qpdf separates tokens its own way. The `control_resave` mutation checks that. When the input has nothing to change (no font, no text position),
+   raise `MutationNotApplicable` with a short fixed reason. `sealgate mutate` and
+   `run_mutations` then skip it and list it under `skipped`. Do not raise it for other errors.
+2. Add `(name, description, fn)` to `_ENTRIES` and `(status, codes)` to `EXPECT`. The name is
+   lowercase with underscores.
 3. `test_every_mutation_is_detected` runs all mutations against the golden template and
-   requires a status other than `PASS`. If your mutation passes, a check is missing: that is
-   the finding the mutation exists to show.
+   requires the expected status and finding codes, and a critical signal for `QUARANTINE`. If
+   your mutation passes, a check is missing: that is the finding the mutation exists to show.
+   `sealgate mutate` writes the same expectations to `manifest.json`, and `sealgate eval` lists
+   every file whose status or codes differ under "Mismatches".
 4. Signature attacks are not part of the mutation tool.
 
 ## Docstrings and style

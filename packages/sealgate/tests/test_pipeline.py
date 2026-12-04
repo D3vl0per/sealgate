@@ -131,7 +131,7 @@ def test_sandbox_error_is_check_error(
     monkeypatch.setattr(pipeline, "run_worker", fail)
     v = golden_engine.verify(base, expected=expected)
     assert v["status"] == "QUARANTINE"
-    assert {"code": "CHECK_ERROR", "severity": "QUARANTINE", "check": "structure", "detail": "timeout"} in v[
+    assert {"code": "CHECK_ERROR", "severity": "QUARANTINE", "check": "worker", "detail": "timeout"} in v[
         "findings"
     ]
     assert v["skeletonSha256"] is None

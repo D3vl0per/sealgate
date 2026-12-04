@@ -35,6 +35,14 @@ dev = [
     "sealgate-server",
     "playwright>=1.65.3",
 ]
+# Opt-in local fuzzing tools (fuzz/README.md). Not in default-groups: uv sync, make test,
+# builds and CI never install them. Use: uv run --group fuzz ...
+# atheris ships x86_64 Linux wheels only; elsewhere the harnesses use their pure-Python driver.
+fuzz = [
+    "hypothesis>=6.100",
+    "pypdfium2>=4.30",
+    "atheris>=2.3; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
 
 [tool.ruff]
 line-length = 110
@@ -48,12 +56,15 @@ convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/**" = ["S101", "PLR2004"]
+# fuzz/: local fuzzing tools (fuzz/README.md), not shipped. Asserts are the oracles, random is fuzz
+# input, subprocess calls run the local CLI, and imports are ordered for coverage instrumentation.
+"fuzz/**" = ["S101", "S311", "S603", "S607", "PLR2004", "PLC0415", "E402", "PLR0911", "PLR0912", "PLR0913", "PLR0915"]
 # Docstring rules (D, Google style) apply only to the public API: api.py, templates/, tools/.
 # Everything else is exempt (the negated patterns below select the exempt files).
 "!packages/sealgate/src/sealgate/{api.py,templates/**,tools/**}" = ["D"]
 
 [tool.ty.environment]
-root = ["packages/sealgate/src", "packages/sealgate-server/src", "packages/sealgate-server/tests"]
+root = ["packages/sealgate/src", "packages/sealgate/tests", "packages/sealgate-server/src", "packages/sealgate-server/tests"]
 python-version = "3.12"
 
 [tool.pytest.ini_options]

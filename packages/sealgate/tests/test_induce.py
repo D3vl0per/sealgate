@@ -155,7 +155,7 @@ def test_no_variable_regions(corpus: Path) -> None:
 def test_lines_mode(corpus: Path) -> None:
     res: dict[str, Any] = run_worker(_genuine(corpus, "v1", 1)[0], {"mode": "lines"}, SandboxLimits())
     assert res["ok"] is True
-    assert res["skeleton"]["alg"] == "skeleton-v1"
+    assert res["skeleton"]["alg"] == "skeleton-v2"
     labels = [ln for ln in res["lines"] if ln["text"].strip() == "Inspector:"]
     assert len(labels) == 1
     ln = labels[0]

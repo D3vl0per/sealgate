@@ -28,7 +28,7 @@ def test_genuine_pdf_parses(corpus: Path) -> None:
     data = (corpus / entry["id"]).read_bytes()
     result = run_worker(data, {"fieldSets": {}}, SandboxLimits())
     assert result["ok"] is True
-    assert result["skeleton"]["alg"] == "skeleton-v1"
+    assert result["skeleton"]["alg"] == "skeleton-v2"
     assert "textBySet" in result and "objectTokens" in result
 
 

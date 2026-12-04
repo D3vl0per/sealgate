@@ -19,9 +19,10 @@ RAW_TOKEN = re.compile(
     rb"|SubmitForm|ImportData|GoToR|GoToE)(?![A-Za-z0-9])"
 )
 STREAM_START = re.compile(rb">>\s*stream(?:\r\n|\n)")
-OBJ_HEADER = re.compile(rb"(?<![0-9])(\d+)\s+(\d+)\s+obj\b")
+# numbers are at most 20 digits (int() refuses more than 4300; no reader takes such numbers)
+OBJ_HEADER = re.compile(rb"(?<![0-9])(\d{1,20})\s+(\d{1,10})\s+obj\b")
 # (?![0-9]) stops backtracking into a shorter number: "/Length 12 0 R" must not yield "/Length 1".
-DIRECT_LENGTH = re.compile(rb"/Length\s+(\d+)(?![0-9])(?!\s+\d+\s+R)")
+DIRECT_LENGTH = re.compile(rb"/Length\s+(\d{1,20})(?![0-9])(?!\s+\d+\s+R)")
 HEX_ESCAPE = re.compile(rb"#([0-9A-Fa-f]{2})")
 HEADER_WINDOW = 65536
 

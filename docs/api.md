@@ -111,7 +111,9 @@ Branch on `code`, not on `message`.
 | 409 | `template_invalid` | The stored template file does not validate. Fix it on disk. |
 | 409 | `template_changed` | The template changed during `learn`. Retry. |
 | 409 | `not_pending` | Only a pending candidate can be approved. |
-| 409 | `version_id_in_use` | The version id given to `approve` exists. |
+| 409 | `version_id_in_use` | The version id given to `approve` exists (a refresh may reuse the id of the version it replaces). |
+| 409 | `refresh_invalid` | A refresh candidate changes the skeleton, drops the hardening profile of the version it replaces, or has a profile of another version, without a required key or under another key. |
+| 409 | `refresh_loosens` | A refresh candidate loosens budgets and `acceptLoosening` was not sent. The body also holds `refresh`, the diff. |
 | 409 | `digest_mismatch` | The candidate or the policy changed since the digest was read. |
 | 409 | `profile_key_missing` | The candidate has a hardening profile and the server has no profile key. |
 | 413 | `too_large` | The body, or one form part, is over its limit. |
@@ -176,7 +178,7 @@ allowed once:
 | --- | --- | --- |
 | `file` | yes | The PDF. Up to `http.max_upload_bytes`. |
 | `expected` | no | JSON `{"requestId": "...", "fields": {"name": "text"}}`. Field values the caller expects. A field with `expected: true` in the template is compared with it. |
-| `template_id` | no | Only consider this template id. Without it every template in the store is considered. |
+| `template_id` | no | Only consider this template id. Without it every template in the store is considered. Pass it whenever the store holds more than one template: an unbound document whose layout matches no version runs without the template's policy (no `SIG_MISSING`, no learned gap budget), and a worker failure ranks critical only when the request is bound. |
 | `rules` | no | YAML or JSON of one template or a list, used instead of the store. Needs `verify:inline-rules` and `http.allow_inline_rules`. The verdict then has `rulesSource: "inline"`. |
 | `attest` | no | `true` or `false`. See Attestations. |
 | `inventory` | no | `true` or `false`. See Inventory. |
@@ -200,7 +202,11 @@ as a file, so a value from a variable could read a local file.
 ### GET /v1/templates
 
 Scope `templates:read`. `{"templates": [{"id", "description", "versions": [{"id", "status",
-"digest"}]}]}`, sorted by id. `digest` is the approval digest of that version.
+"digest", "profileVersion", "profile"}]}]}`, sorted by id. `digest` is the approval digest of that
+version. `profileVersion` is the format version of its hardening profile (null without one), and
+`profile` says what it needs: `ok`, `learn again` (older than this sealgate takes), `upgrade
+sealgate` (newer than it reads) or `none` (no profile). `sealgate templates check DIR` gives the
+same per version on the command line.
 
 ### GET /v1/templates/{id}
 
@@ -212,7 +218,11 @@ invalid id. The server answers from its in-memory copy (see Templates on disk in
 ### GET /v1/templates/{id}/versions/{version}
 
 Scope `templates:read`. What an approval digest covers: `{"version": {...}, "policy": {...},
-"digest": "<hex>"}`. A reviewer reads this and sends the digest back with `approve`.
+"digest": "<hex>"}`. A reviewer reads this and sends the digest back with `approve`. For a
+refresh candidate it also holds `refresh`: the version it removes, the profile keys added,
+removed or changed, and the numeric budget diff (`loosens`, `minorLoosens`, `tightens`, and
+`loosening`, a list of `{"path", "old", "new", "loosens"}`, minor entries marked `"minor":
+true`; see "Profile version" in the template format).
 
 ### PUT /v1/templates/{id}
 
@@ -254,9 +264,14 @@ curl -sS http://127.0.0.1:8080/v1/templates/induce \
 
 ### POST /v1/templates/{id}/learn
 
-Scope `templates:write`. Form part `samples[]` (repeat). Groups the samples by layout and
-adds one pending candidate per new layout to the stored template. Returns
-`{"added": ["cand-1a2b3c4d"], "skipped": <samples that could not be used>}`. Candidates
+Scope `templates:write`. Form part `samples[]` (repeat), optional part `refresh` (`true` or
+`false`, default `false`), optional part `pinSignerCerts` (`true` or `false`: sets the template
+option of that name before learning). Groups the samples by layout and adds one pending candidate per new
+layout to the stored template. With `refresh=true` a layout that already has an approved
+version gets a refresh candidate too (see "Profile version" in the template format). Returns
+`{"added": ["cand-1a2b3c4d"], "skipped": <samples that could not be used>, "warnings": [...]}`.
+A layout learned from fewer than 3 samples gets the warning "fewer than 3 samples: value
+pins disabled". Candidates
 have no effect on verdicts until approved. `422 learn_failed` when learning could not run.
 `409 template_changed` when the template changed while learning.
 
@@ -276,11 +291,16 @@ curl -sS -X POST -H "Authorization: Bearer $REVIEWER" -H 'Content-Type: applicat
 ### POST /v1/templates/{id}/versions/{candidate}/approve
 
 Scope `templates:approve`. `Content-Type: application/json`, body
-`{"as": "<new version id>", "by": "<approver name>", "digest": "<hex>"}`. `as` is 1 to 64
+`{"as": "<new version id>", "by": "<approver name>", "digest": "<hex>"}`, plus
+`"acceptLoosening": true` to approve a refresh that loosens budgets. `as` is 1 to 64
 characters starting with a letter or digit (`A-Za-z0-9._-`). `by` is 1 to 128 characters.
 `digest` is required: it must equal the candidate's current digest from the version route,
 so a change between review and approval is refused (`409 digest_mismatch`). The candidate
-must be pending (`409 not_pending`) and `as` must be unused (`409 version_id_in_use`).
+must be pending (`409 not_pending`) and `as` must be unused (`409 version_id_in_use`). A
+refresh candidate must keep the skeleton and the hardening profile of the version it replaces,
+with a complete profile of the current version under the same key (`409 refresh_invalid`); `as`
+may be that version's id. A refresh that loosens any budget (minor numbers aside) needs `acceptLoosening`
+(`409 refresh_loosens` without it, with the diff in `refresh`).
 Returns the approved version, with `approval` holding the approver name (`by`), the id of
 the token that approved it (`tokenId`), the time (`at`) and the `digest`. The approver name is recorded as sent. The
 token id is what ties the approval to a credential.
@@ -513,7 +533,7 @@ The statement:
     "rulesDigest": "<sha256>",
     "skeletonSha256": "<sha256>",
     "tlshDistance": 12,
-    "verifier": {"id": "sealgate", "version": "0.1.0"},
+    "verifier": {"id": "sealgate", "version": "0.1.1"},
     "timeVerified": "2026-12-01T10:00:00Z"
   }
 }

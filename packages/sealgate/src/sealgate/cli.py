@@ -30,16 +30,34 @@ from sealgate.checks.rawscan import RAW_TOKEN
 from sealgate.checks.similarity import tlsh_hash
 from sealgate.hardening import ProfileKeyError
 from sealgate.hardening.facts import reference_glyphs
+from sealgate.hardening.profile import (
+    FEW_SAMPLES_WARNING,
+    LAYOUT_WARNING,
+    MIN_PIN_SAMPLES,
+    NO_REFERENCE_WARNING,
+    profile_status,
+    profile_version,
+    unbounded_layout,
+    unverified_fonts,
+)
 from sealgate.integrity import IntegrityError, SigningKey, VerifyKey, signed_keyid, verify_response
 from sealgate.matchers import MatcherError, load_library
 from sealgate.sandbox import SandboxError, run_worker
 from sealgate.settings import Settings, SettingsError, load_settings
 from sealgate.signals import SignalConfigError, summarize
-from sealgate.templates import LearnError, TemplateError, TemplateStore, approve, learn
+from sealgate.templates import (
+    LearnError,
+    TemplateError,
+    TemplateStore,
+    approve,
+    learn,
+    load_template,
+    refresh_summary,
+)
 from sealgate.templates.induce import InduceError, induce
 from sealgate.templates.store import dump
 from sealgate.tools.evaluate import cases_from_dir, evaluate, render_markdown
-from sealgate.tools.mutate import mutate
+from sealgate.tools.mutate import MUTATIONS, run_mutations
 
 EXIT = {"PASS": 0, "QUARANTINE": 10, "REJECT": 20}
 USAGE = 2
@@ -234,6 +252,8 @@ def cmd_learn(args: argparse.Namespace) -> int:
         settings=settings,
         reference_fonts=_reference_fonts(args.reference_font),
         harden=not args.no_hardening,
+        refresh=args.refresh,
+        pin_signer_certs=True if args.pin_signer_certs else None,
     )
     store.put(res["template"])
     _emit(
@@ -242,6 +262,7 @@ def cmd_learn(args: argparse.Namespace) -> int:
             "added": res["added_candidates"],
             "skipped": res["skipped"],
             "fields": res["report"],
+            "warnings": res.get("warnings", []),
         }
     )
     return 0
@@ -250,10 +271,62 @@ def cmd_learn(args: argparse.Namespace) -> int:
 def cmd_approve(args: argparse.Namespace) -> int:
     store = _store(args, _settings(args))
     tpl = store.get(args.id)
-    version = approve(tpl, args.candidate, args.as_id, args.by)
+    summary = refresh_summary(tpl, args.candidate)
+    if summary is not None and summary["loosens"] and not args.accept_loosening:
+        _emit({"approved": None, "refresh": summary})  # the diff, before anything is approved
+        raise CliError(
+            f"the refresh loosens {summary['loosens']} budget(s): review it, then pass --accept-loosening"
+        )
+    version = approve(tpl, args.candidate, args.as_id, args.by, accept_loosening=args.accept_loosening)
     store.put(tpl)
-    _emit({"approved": version["id"], "by": version["approval"]["by"], "at": version["approval"]["at"]})
+    out: dict[str, Any] = {
+        "approved": version["id"],
+        "by": version["approval"]["by"],
+        "at": version["approval"]["at"],
+    }
+    if summary is not None:
+        out["refresh"] = summary  # the version removed and what the profile changes
+    _emit(out)
     return 0
+
+
+def cmd_templates_check(args: argparse.Namespace) -> int:
+    """List each template version with its profile version and what it needs. Exit 1 when a
+    version must be learned again, needs a newer sealgate, or a template does not load."""
+    root = Path(args.dir)
+    if not root.is_dir():
+        raise CliError("templates directory not found")
+    lib = load_library(_settings(args).matchers_path)
+    out: list[dict[str, Any]] = []
+    action = False
+    for path in sorted([*root.glob("*.yaml"), *root.glob("*.json")]):
+        try:
+            tpl = load_template(path, lib)
+        except TemplateError as e:
+            out.append({"file": path.name, "error": str(e)})
+            action = True
+            continue
+        rows = []
+        for v in tpl.get("versions", []):
+            prof = v.get("hardening")
+            status = profile_status(prof)
+            notes = [FEW_SAMPLES_WARNING] if prof and prof.get("samples", 3) < MIN_PIN_SAMPLES else []
+            notes += [NO_REFERENCE_WARNING.format(fam) for fam in unverified_fonts(prof)]
+            notes += [LAYOUT_WARNING.format(fam, ts) for fam, ts in unbounded_layout(prof)]
+            action = action or status in ("learn again", "upgrade sealgate")
+            rows.append(
+                {
+                    "id": v["id"],
+                    "status": v["status"],
+                    "profileVersion": profile_version(prof) if prof else None,
+                    "learnedWith": (prof or {}).get("learnedWith"),
+                    "profile": status,
+                    **({"warning": "; ".join(notes)} if notes else {}),
+                }
+            )
+        out.append({"id": tpl["id"], "versions": rows})
+    _emit({"templates": out, "needsAction": action})
+    return 1 if action else 0
 
 
 def cmd_mutate(args: argparse.Namespace) -> int:
@@ -261,13 +334,34 @@ def cmd_mutate(args: argparse.Namespace) -> int:
     names = [n for n in args.only.split(",") if n] if args.only else None
     out = Path(args.out)
     try:
-        results = list(mutate(base, names))
+        run = run_mutations(base, names)
     except KeyError as e:
         raise CliError(str(e.args[0])) from None
+    except ValueError as e:
+        raise CliError(str(e)) from None
+    if not run.variants:
+        raise CliError("no mutation could be applied to this input")
     out.mkdir(parents=True, exist_ok=True)
-    for name, data in results:
+    for name, data in run.variants:
         (out / f"{name}.pdf").write_bytes(data)
-    _emit({"written": [f"{n}.pdf" for n, _ in results], "dir": str(out)})
+    # what each variant must give, for `sealgate eval` against a template learned from the base
+    fixtures = [
+        {
+            "id": f"{n}.pdf",
+            "cls": "genuine" if MUTATIONS[n].status == "PASS" else "mutation",
+            "expect_status": MUTATIONS[n].status,
+            "expect_codes": list(MUTATIONS[n].codes),
+        }
+        for n, _ in run.variants
+    ]
+    (out / "manifest.json").write_text(json.dumps({"fixtures": fixtures}, indent=1) + "\n")
+    _emit(
+        {
+            "written": [f"{n}.pdf" for n, _ in run.variants],
+            "skipped": [{"name": s.name, "reason": s.reason} for s in run.skipped],
+            "dir": str(out),
+        }
+    )
     return 0
 
 
@@ -524,7 +618,17 @@ def _add_verify_response(vr: argparse.ArgumentParser) -> None:
     vr.add_argument("--max-skew", type=int, default=60, metavar="SECONDS")
 
 
-def build_parser() -> argparse.ArgumentParser:
+def _add_templates(tp: argparse.ArgumentParser) -> None:
+    tsub = tp.add_subparsers(dest="templates_cmd", required=True)
+    tc = tsub.add_parser(
+        "check", help="profile version of every template version; exit 1 when one needs action"
+    )
+    tc.set_defaults(fn=cmd_templates_check)
+    tc.add_argument("dir")
+    _common(tc)
+
+
+def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 (one parser, every command)
     ap = argparse.ArgumentParser(prog="sealgate", description="Check PDFs against learned layouts.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -554,6 +658,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--reference-font", action="append", help="FAMILY=PATH, adds the font's glyphs to the profile"
     )
     le.add_argument("--no-hardening", action="store_true")
+    le.add_argument(
+        "--refresh",
+        action="store_true",
+        help="add a candidate that replaces the approved version of each layout found "
+        "(automatic when a profile must be learned again)",
+    )
+    le.add_argument(
+        "--pin-signer-certs",
+        action="store_true",
+        help="set the template option pinSignerCerts: pin the samples' signer certificates and chains",
+    )
     _common(le, key=True, templates=True)
 
     a = add("approve", cmd_approve, "approve a pending candidate")
@@ -561,7 +676,14 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--candidate", required=True)
     a.add_argument("--as", dest="as_id", required=True, metavar="VERSION")
     a.add_argument("--by", required=True, metavar="NAME")
+    a.add_argument(
+        "--accept-loosening",
+        action="store_true",
+        help="approve a refresh whose profile loosens budgets (the diff is shown first)",
+    )
     _common(a, templates=True)
+
+    _add_templates(add("templates", lambda _: USAGE, "template maintenance"))
 
     m = add("mutate", cmd_mutate, "write attack variants of a genuine PDF")
     m.add_argument("file")

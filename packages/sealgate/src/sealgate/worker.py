@@ -7,7 +7,7 @@ Reads from stdin one JSON request line, then the PDF bytes (no file is written a
   {"fields": [{"name", "rect"}...]}  or  {"fieldSets": {"<templateId>": [{"name", "rect"}...]}}
   or {"mode": "lines"} (skeleton and text lines, for template induction)
 and prints one JSON object on stdout. It returns facts only:
-the skeleton-v1 structure, risk paths, per-field text and the
+the skeleton-v2 structure, risk paths, per-field text and the
 boilerplate text. The parent process never parses PDFs itself.
 
 Errors are reported as class names only (no messages, no values).
@@ -90,6 +90,31 @@ def strip_subset(name: str) -> str:
     if name.startswith("/"):
         return "/" + SUBSET_PREFIX.sub("", name[1:])
     return SUBSET_PREFIX.sub("", name)
+
+
+PDF_WS = b" \t\r\n\x0c\x00"
+
+
+def _pdfminer_whitespace() -> None:
+    """pdfminer's ASCII85 and ASCIIHex decoders reject NUL and form feed, which PDF counts as
+    whitespace (a parse error on a valid file): strip every PDF whitespace byte first. The
+    hardening facts count that whitespace (wrapperWhitespace)."""
+    from pdfminer import ascii85, pdftypes
+
+    if getattr(ascii85, "_sealgate_ws", False):
+        return
+    a85, ahx = ascii85.ascii85decode, ascii85.asciihexdecode
+
+    def a85_ws(data: bytes) -> bytes:
+        return a85(data.translate(None, PDF_WS))
+
+    def ahx_ws(data: bytes) -> bytes:
+        return ahx(data.translate(None, PDF_WS))
+
+    for mod in (ascii85, pdftypes):  # pdftypes imported the names
+        setattr(mod, "ascii85decode", a85_ws)  # noqa: B010 (a module attribute the checker types)
+        setattr(mod, "asciihexdecode", ahx_ws)  # noqa: B010
+    setattr(ascii85, "_sealgate_ws", True)  # noqa: B010
 
 
 class LimitExceeded(Exception):
@@ -212,31 +237,56 @@ class Normalizer:
 
 
 def skeleton_of(pdf, pk):
+    from sealgate.hardening.facts import METADATA_ALLOWLIST
+
     n = Normalizer(pk)
     root = n.norm(pdf.Root, 0, "Root")
+    if isinstance(root, dict):
+        # harmless metadata keys (/Lang, /PageLabels, ...) do not make another layout: they
+        # are walked for risks above, and the hardening profile checks them (an unseen one is
+        # UNSEEN_METADATA_KEY when its value keeps to its rule, critical otherwise)
+        root = {k: v for k, v in root.items() if k not in METADATA_ALLOWLIST["dict:/Catalog"]}
     pages = []
+
+    # every entry is type-checked: a hostile type changes the skeleton, it never stops the run
+    def d(v):
+        return v if isinstance(v, pk.Dictionary) else pk.Dictionary()
+
+    def a(v):
+        return list(v) if isinstance(v, pk.Array) else []
+
+    def key(v, k):
+        return str(v.get(k, "/?")) if isinstance(v, pk.Dictionary) else "<" + type(v).__name__ + ">"
+
     for p in pdf.pages:
-        res = p.obj.get("/Resources", pk.Dictionary())
-        mb = p.mediabox
-        fonts = res.get("/Font", pk.Dictionary())
-        xobjs = res.get("/XObject", pk.Dictionary())
-        annots = p.obj.get("/Annots", pk.Array())
+        res = d(p.obj.get("/Resources"))
+        try:
+            mb = [_rnd(x) for x in p.mediabox]
+        except Exception:
+            mb = ["<bad>"]
         pages.append(
             {
-                "mediaBox": [_rnd(x) for x in mb],
-                "fonts": sorted(strip_subset(str(f.get("/BaseFont", "/?"))) for f in fonts.values()),
-                "xobjects": sorted(str(x.get("/Subtype", "/?")) for x in xobjs.values()),
-                "annots": sorted(str(a.get("/Subtype", "/?")) for a in annots),
+                "mediaBox": mb,
+                "fonts": sorted(strip_subset(key(f, "/BaseFont")) for f in d(res.get("/Font")).values()),
+                "xobjects": sorted(key(x, "/Subtype") for x in d(res.get("/XObject")).values()),
+                "annots": sorted(key(x, "/Subtype") for x in a(p.obj.get("/Annots"))),
             }
         )
+    # terminal fields by full name, through the same walk as the signature facts: a field
+    # nested under /Kids shows in the skeleton like a top-level one
+    from sealgate.hardening.facts import FieldTreeTooLarge, form_fields
+
     fields = []
     acro = pdf.Root.get("/AcroForm")
-    if acro is not None:
-        for f in acro.get("/Fields", pk.Array()):
-            fields.append({"name": str(f.get("/T", "")), "type": str(f.get("/FT", ""))})
+    if isinstance(acro, pk.Dictionary):
+        try:
+            for name, ft, _ in form_fields(acro, pk, set()):
+                fields.append({"name": name, "type": str(ft) if ft is not None else ""})
+        except FieldTreeTooLarge:  # reported by the hardening facts; the skeleton just differs
+            fields = [{"name": "<too large>", "type": ""}]
     return {
-        "alg": "skeleton-v1",
-        "version": str(pdf.pdf_version),
+        # the header version is not part of the skeleton: the hardening profile pins it
+        "alg": "skeleton-v2",
         "extensionLevel": int(pdf.extension_level),
         "pageCount": len(pdf.pages),
         "pages": pages,
@@ -263,6 +313,7 @@ def extract_text(source, field_sets):
     """
     from pdfminer.high_level import extract_pages
 
+    _pdfminer_whitespace()
     chars_by_page = []
     for page in extract_pages(source, laparams=None):
         found = []
@@ -309,12 +360,25 @@ OBJECT_TOKEN = re.compile(
 )
 
 
+def _in_use(pdf):
+    """(num, gen) of every in-use xref entry. By xref entry, not pdf.objects: an indirect
+    number or boolean comes back as a plain Python value there, without an objgen."""
+    return [og for og, e in sorted(pdf.get_xref_table().items()) if e.type in (1, 2) and og != (0, 0)]
+
+
+def indirect_objects(pdf):
+    """Every in-use indirect object; numbers and booleans come as plain Python values."""
+    return [pdf.get_object(og) for og in _in_use(pdf)]
+
+
 def object_tokens(pdf, pk):
     """Risky names in every cross-referenced object (any type), including objects inside object
     streams. pikepdf writes names canonically, so #xx escapes are already decoded. An object that
     cannot be written back is reported as SCAN_ERROR (fail closed), not skipped."""
     found = set()
-    for o in pdf.objects:
+    for o in indirect_objects(pdf):
+        if not isinstance(o, pk.Object):
+            continue  # an indirect number, boolean or null holds no name
         try:
             text = (
                 o.stream_dict.unparse(resolved=True) if isinstance(o, pk.Stream) else o.unparse(resolved=True)
@@ -388,6 +452,8 @@ def extract_lines(source):
     from pdfminer.high_level import extract_pages
     from pdfminer.layout import LAParams, LTTextLineHorizontal
 
+    _pdfminer_whitespace()
+
     out = []
     pages = []
 
@@ -437,7 +503,7 @@ def run(data, request):
             except Exception as e:  # a collector failure must not fail the whole run
                 result["hardening"] = {"error": type(e).__name__}
         result["objectTokens"] = object_tokens(pdf, pikepdf)
-        result["objectNumbers"] = sorted({o.objgen[0] for o in pdf.objects if o.objgen != (0, 0)})
+        result["objectNumbers"] = sorted(num for num, _ in _in_use(pdf))
         result["parserWarnings"] = sorted({warning_kind(w) for w in pdf.get_warnings()})
         hard: dict[str, Any] = result.get("hardening") or {}
         if hard and "error" not in hard:

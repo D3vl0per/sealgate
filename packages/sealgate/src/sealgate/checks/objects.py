@@ -8,6 +8,7 @@ quote document bytes, so they never reach a finding.
 from collections.abc import Collection
 from typing import Any
 
+from sealgate.signals import WORKER_CHECK
 from sealgate.types import Finding, finding
 
 REPAIR_MARKERS = ("damaged", "reconstruct", "xref not found", "recover", "invalid xref", "bad xref")
@@ -17,7 +18,7 @@ def parse_error(facts: dict[str, Any]) -> list[Finding]:
     """PARSE_ERROR when the worker could not parse the document (reason is an exception name)."""
     if facts.get("ok"):
         return []
-    return [finding("PARSE_ERROR", "QUARANTINE", "structure", str(facts.get("reason", "")))]
+    return [finding("PARSE_ERROR", "QUARANTINE", WORKER_CHECK, str(facts.get("reason", "")))]
 
 
 def structure(facts: dict[str, Any], allowed_risk: Collection[str], allow_encrypted: bool) -> list[Finding]:
